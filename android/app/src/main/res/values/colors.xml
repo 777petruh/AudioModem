@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand">#1565C0</color>
+    <color name="brand_dark">#0D47A1</color>
+    <color name="accent">#2E7D32</color>
+    <color name="ic_launcher_background">#0D47A1</color>
+    <color name="log_user">#1565C0</color>
+    <color name="log_phone">#2E7D32</color>
+    <color name="log_system">#757575</color>
+    <color name="log_error">#C62828</color>
+    <color name="log_debug">#6A1B9A</color>
+</resources>

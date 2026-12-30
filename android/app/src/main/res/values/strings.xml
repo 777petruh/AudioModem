@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Audio Modem SPP</string>
+
+    <string name="tab_terminal">Терминал</string>
+    <string name="tab_settings">Настройки</string>
+    <string name="tab_debug">Отладка</string>
+
+    <string name="btn_connect">Подключить</string>
+    <string name="btn_disconnect">Отключить</string>
+    <string name="btn_send">Отправить</string>
+    <string name="btn_clear">Очистить диалог</string>
+    <string name="btn_ping">PING</string>
+    <string name="btn_tone">Тон 1200 Гц</string>
+    <string name="btn_tone_stop">Тон ВКЛ (стоп)</string>
+    <string name="action_tone_off">Остановить тон 1200 Гц</string>
+    <string name="menu_desc">Меню действий</string>
+    <string name="btn_setup_on">Калибровка ВКЛ</string>
+    <string name="btn_setup_off">Калибровка ВЫКЛ</string>
+    <string name="btn_read">Опросить состояние</string>
+    <string name="btn_refresh">Обновить список</string>
+    <string name="btn_pair">Сопрячь</string>
+    <string name="btn_apply_vol">Применить</string>
+    <string name="btn_apply_baud">Применить</string>
+
+    <string name="hint_message">Текст сообщения (до 8192 байт UTF-8)</string>
+    <string name="hint_device">Bluetooth-устройство (ESP32-AudioModem)</string>
+    <string name="hint_vol">Громкость ЦАП (10..127)</string>
+
+    <string name="label_device">Устройство Bluetooth</string>
+    <string name="label_baud">Скорость модема (бод)</string>
+    <string name="label_vol">Громкость ЦАП (10..127)</string>
+    <string name="label_tone">Тестовый тон</string>
+    <string name="label_setup">Режим калибровки (SETUP)</string>
+    <string name="label_debug">Режим отладки (Debug)</string>
+    <string name="label_debug_tab">Вывод HEX и событий ARQ</string>
+    <string name="debug_desc">Включает на ESP32 вывод сырых принятых байтов (BYTES:…), событий ARQ (ARQ:NAK/TIMEOUT) и показывает служебные строки в терминале.</string>
+    <string name="setup_desc">Светодиод ESP32 показывает уровень сигнала с ПК: фиолетовый — тишина, жёлтый — слабый, зелёный — оптимальный, красный — перегрузка.</string>
+    <string name="tone_desc">ESP32 генерирует непрерывный тон 1200 Гц на ЦАП (GPIO 25) для настройки микрофонного входа ПК.</string>
+    <string name="baud_desc">Скорость должна совпадать со скоростью на ПК (pc_modem.py). Сохраняется на ESP32 во flash.</string>
+    <string name="vol_desc">Амплитуда синусоиды на ЦАП ESP32. Сохраняется на ESP32 во flash.</string>
+    <string name="status_bt">Bluetooth: %1$s</string>
+    <string name="status_none">не подключено</string>
+    <string name="status_tx">TX: %1$s</string>
+    <string name="status_idle">ожидание</string>
+    <string name="status_sending">отправка…</string>
+    <string name="status_sent">доставлено</string>
+    <string name="status_fail">ошибка</string>
+    <string name="counter_sent">Отправлено: %1$d</string>
+    <string name="counter_received">Получено: %1$d</string>
+
+    <string name="toast_no_device">Выберите устройство</string>
+    <string name="toast_not_connected">Нет подключения к ESP32. Выполните сопряжение и подключитесь во вкладке «Настройки».</string>
+    <string name="toast_empty_msg">Пустое сообщение</string>
+    <string name="toast_too_long">Сообщение длиннее 8192 байт UTF-8</string>
+    <string name="toast_permission_bt">Нужно разрешение на Bluetooth</string>
+    <string name="toast_permission_audio">Нужно разрешение на микрофон</string>
+    <string name="toast_bt_off">Bluetooth выключен</string>
+
+    <string name="channel_name">Audio Modem SPP</string>
+    <string name="channel_desc">Фоновое поддержание связи с ESP32-AudioModem</string>
+    <string name="notif_title">Audio Modem SPP</string>
+    <string name="notif_text">Подключено: %1$s</string>
+
+    <string name="show_full">Показать полностью (%1$d симв.)</string>
+    <string name="collapse">Свернуть</string>
+    <string name="copy_text">Копировать текст</string>
+    <string name="resend">Повторить отправку</string>
+    <string name="copied">Скопировано</string>
+    <string name="shared_inserted">Текст вставлен в поле ввода</string>
+</resources>

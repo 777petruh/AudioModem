@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/action_ping"
+        android:title="@string/btn_ping" />
+    <item
+        android:id="@+id/action_tone"
+        android:title="@string/btn_tone" />
+    <item
+        android:id="@+id/action_clear"
+        android:title="@string/btn_clear" />
+</menu>
