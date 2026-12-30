@@ -324,7 +324,7 @@ public class ModemService extends Service {
             case RECV:
                 state.receivedCount++;
                 LogStore.get().add(new LogEntry(System.currentTimeMillis(), LogEntry.KIND_RX,
-                        ev.text, line, false));
+                        TextCompression.decompress(ev.text), line, false));
                 break;
             case DEBUG_BYTES:
                 LogStore.get().add(new LogEntry(System.currentTimeMillis(), LogEntry.KIND_DEBUG,
@@ -377,20 +377,17 @@ public class ModemService extends Service {
             String line = raw;
             // Перевод строки внутри сообщения невозможен — заменяем на пробел, если строка не пустая.
             if (line.trim().isEmpty()) continue;
-            byte[] utf8 = line.getBytes(StandardCharsets.UTF_8);
-            if (utf8.length > ModemProtocol.MAX_MESSAGE_BYTES) return SEND_TOO_LONG;
-            String wire = (usePrefix ? "DATA:" : "") + line;
+            // Сжатие применяется, только если оно уменьшает размер (см. TextCompression).
+            String payload = TextCompression.compress(line);
+            byte[] wireBytes = payload.getBytes(StandardCharsets.UTF_8);
+            if (wireBytes.length > ModemProtocol.MAX_MESSAGE_BYTES) return SEND_TOO_LONG;
+            String wire = (usePrefix ? "DATA:" : "") + payload;
             conn.sendLine(wire);
-            int len = utf8.length;
-            String shown = line;
             LogStore.get().add(new LogEntry(System.currentTimeMillis(), LogEntry.KIND_USER,
-                    shown, wire, true));
+                    line, wire, true));
             state.txState = TX_SENDING;
             state.lastError = "";
             sent++;
-            if (sent == 1) {
-                // для первой строки фиксируем длину в первой записи уже показано
-            }
         }
         if (sent == 0) return SEND_EMPTY;
         notifyChanged();

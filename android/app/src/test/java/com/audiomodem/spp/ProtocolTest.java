@@ -60,4 +60,31 @@ public class ProtocolTest {
         assertEquals(127, ModemProtocol.clampVolume(999));
         assertEquals(45, ModemProtocol.clampVolume(45));
     }
+
+    @Test
+    public void compressionRoundTripAndOnlyWhenSmaller() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 20; i++) sb.append("Проверка сжатия текста. ");
+        String text = sb.toString().trim();
+        String packed = TextCompression.compress(text);
+        org.junit.Assert.assertTrue(packed.startsWith(TextCompression.PREFIX));
+        org.junit.Assert.assertTrue(packed.length() < text.getBytes(StandardCharsets.UTF_8).length);
+        assertEquals(text, TextCompression.decompress(packed));
+
+        // Короткие и несжимаемые строки не трогаем
+        assertEquals("коротко", TextCompression.compress("коротко"));
+        assertEquals("обычный текст", TextCompression.decompress("обычный текст"));
+        // Битый маркер — возвращается как есть
+        assertEquals("~Z1:!!!", TextCompression.decompress("~Z1:!!!"));
+    }
+
+    @Test
+    public void decompressMatchesPythonZlibVector() {
+        // Вектор сформирован в Python (pc_modem.compress_text) для строки "Привет, мир! " * 10
+        String text = ("Привет, мир! " ).repeat(10).trim();
+        String pythonVector = "~Z1:eNq7MP9iw4UdFzZd2HqxSUfhwp4LOy42KCpcGA6iAK2Fh6k=";
+        assertEquals(text, TextCompression.decompress(pythonVector));
+        // Обратное направление: сжатие Java читает Python
+        assertEquals(pythonVector, TextCompression.compress(text));
+    }
 }

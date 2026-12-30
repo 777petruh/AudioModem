@@ -269,9 +269,15 @@ public class MainActivity extends AppCompatActivity implements ModemService.List
 
             @Override
             public void afterTextChanged(Editable s) {
-                int bytes = s.toString().getBytes(StandardCharsets.UTF_8).length;
-                textByteCount.setText(bytes + " / " + ModemProtocol.MAX_MESSAGE_BYTES + " байт UTF-8");
-                textByteCount.setTextColor(bytes > ModemProtocol.MAX_MESSAGE_BYTES
+                String text = s.toString();
+                int bytes = text.getBytes(StandardCharsets.UTF_8).length;
+                String compressed = TextCompression.compress(text);
+                int wireBytes = compressed.getBytes(StandardCharsets.UTF_8).length;
+                boolean compressedOn = !compressed.equals(text);
+                String label = bytes + " / " + ModemProtocol.MAX_MESSAGE_BYTES + " байт UTF-8";
+                if (compressedOn) label += " → сжато " + wireBytes + " байт";
+                textByteCount.setText(label);
+                textByteCount.setTextColor(wireBytes > ModemProtocol.MAX_MESSAGE_BYTES
                         ? ContextCompat.getColor(MainActivity.this, R.color.log_error)
                         : ContextCompat.getColor(MainActivity.this, R.color.log_system));
                 // getLineCount() обновляется только после переразметки текста,

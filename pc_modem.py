@@ -1,4 +1,5 @@
 import argparse
+import base64
 import json
 import os
 import queue
@@ -7,6 +8,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import zlib
 from tkinter import messagebox, ttk
 from datetime import datetime
 
@@ -50,6 +52,47 @@ def calc_crc8(data: bytes) -> int:
         for _ in range(8):
             crc = ((crc << 1) ^ 0x07) & 0xFF if (crc & 0x80) else (crc << 1) & 0xFF
     return crc
+
+
+# ===================== СЖАТИЕ ТЕКСТА (ПК ↔ Android) =====================
+# ESP32 прозрачно передаёт байты и ничего не знает о сжатии. Сжатое сообщение
+# упаковывается в ASCII-строку с маркером "~Z1:" + base64(zlib(UTF-8)):
+#   * base64 не содержит переводов строк/нулевых байтов, поэтому не ломает
+#     строковый Bluetooth-протокол ESP32 (RECV:... / DATA:...);
+#   * получатель, не знающий маркера, просто покажет строку как обычный текст;
+#   * если декодирование не удалось, текст показывается без изменений.
+COMPRESS_PREFIX = "~Z1:"
+COMPRESS_MIN_BYTES = 32        # более короткие строки не сжимаем
+MAX_DECOMPRESSED = 65536       # защита от «бомбы» при распаковке
+
+
+def compress_text(text: str) -> str:
+    """Сжать текст для передачи, если это уменьшает его размер."""
+    raw = text.encode("utf-8")
+    if len(raw) < COMPRESS_MIN_BYTES:
+        return text
+    try:
+        comp = zlib.compress(raw, 9)
+        enc = COMPRESS_PREFIX + base64.b64encode(comp).decode("ascii")
+    except Exception:
+        return text
+    if len(enc) <= MAX_MESSAGE_BYTES and len(enc) < len(raw):
+        return enc
+    return text
+
+
+def decompress_text(text: str) -> str:
+    """Распаковать сжатый текст; при любой ошибке вернуть исходную строку."""
+    if not text.startswith(COMPRESS_PREFIX):
+        return text
+    try:
+        payload = base64.b64decode(text[len(COMPRESS_PREFIX):], validate=True)
+        raw = zlib.decompress(payload)
+        if len(raw) > MAX_DECOMPRESSED:
+            return text
+        return raw.decode("utf-8")
+    except Exception:
+        return text
 
 
 class ModemCodec:
@@ -691,9 +734,24 @@ class AudioModem:
         self._rx_expected_seq = 0
         self._rx_msg_buf = bytearray()
         self._lock = threading.Lock()
+        self.compression_enabled = True
 
     def set_debug(self, enabled: bool):
         self.debug_enabled = bool(enabled)
+
+    def set_compression(self, enabled: bool):
+        self.compression_enabled = bool(enabled)
+
+    def _wire_text(self, text: str) -> str:
+        """Текст для передачи в эфир: сжатый, если сжатие включено и даёт выигрыш."""
+        if self.compression_enabled:
+            return compress_text(text)
+        return text
+
+    def _unwrap_text(self, text: str) -> str:
+        """Текст из эфира: распаковка, если строка сжата (при выключенном сжатии
+        сжатые входящие всё равно распознаём — они однозначно помечены маркером)."""
+        return decompress_text(text)
 
     def set_test_tone(self, enabled: bool):
         enabled = bool(enabled)
@@ -794,7 +852,13 @@ class AudioModem:
             self._rx_msg_buf.extend(payload)
             self._rx_expected_seq = (seq + 1) & 0xFF
             if not more:
-                message = bytes(self._rx_msg_buf).decode("utf-8", errors="replace")
+                raw_text = bytes(self._rx_msg_buf).decode("utf-8", errors="replace")
+                message = self._unwrap_text(raw_text)
+                if message != raw_text:
+                    self._emit_debug(
+                        f"[RX] Распаковано: {len(raw_text)} → "
+                        f"{len(message.encode('utf-8'))} байт"
+                    )
                 self._rx_msg_buf.clear()
                 self._rx_expected_seq = 0
                 self._on_decoded_message(message)
@@ -912,7 +976,8 @@ class AudioModem:
                 codec = self.codec
                 if codec is None:
                     continue
-                chunks = codec.split_chunks(text)
+                wire_text = self._wire_text(text)
+                chunks = codec.split_chunks(wire_text)
                 if not chunks:
                     continue
                 total = len(chunks)
@@ -1086,6 +1151,10 @@ class ModemApp:
         self._settings = self._load_settings()
 
         self.debug_var = tk.BooleanVar(value=initial_debug)
+        self.compress_var = tk.BooleanVar(
+            value=bool(self._settings.get("compress", True))
+        )
+        self.modem.set_compression(self.compress_var.get())
         self.msg_var = tk.StringVar()
         self.level_var = tk.StringVar(value="0%")
         self.out_level_var = tk.StringVar(value="0%")
@@ -1250,18 +1319,26 @@ class ModemApp:
         )
         self.debug_check.grid(row=0, column=2, padx=(12, 0))
 
+        self.compress_check = ttk.Checkbutton(
+            bottom,
+            text="Сжатие",
+            variable=self.compress_var,
+            command=self._on_compress_toggle,
+        )
+        self.compress_check.grid(row=0, column=3, padx=(8, 0))
+
         self.tone_btn = ttk.Button(
             bottom,
             text="Тон 1200 Гц",
             command=self.toggle_test_tone,
             state="disabled",
         )
-        self.tone_btn.grid(row=0, column=3, padx=(12, 0))
+        self.tone_btn.grid(row=0, column=4, padx=(12, 0))
 
         self.clear_btn = ttk.Button(
             bottom, text="Очистить диалог", command=self.clear_dialog
         )
-        self.clear_btn.grid(row=0, column=4, padx=(8, 0))
+        self.clear_btn.grid(row=0, column=5, padx=(8, 0))
 
         self._log_system("Готово. Выберите устройства и нажмите «Подключить».")
 
@@ -1269,6 +1346,15 @@ class ModemApp:
         enabled = self.debug_var.get()
         self.modem.set_debug(enabled)
         self._log_system(f"Режим Debug (HEX): {'включён' if enabled else 'выключен'}")
+
+    def _on_compress_toggle(self):
+        enabled = self.compress_var.get()
+        self.modem.set_compression(enabled)
+        self._save_settings()
+        self._log_system(
+            "Сжатие текста: "
+            + ("включено" if enabled else "выключено (обычный текст)")
+        )
 
     def toggle_test_tone(self):
         if not self.modem.connected:
@@ -1370,6 +1456,7 @@ class ModemApp:
         self._settings["input"] = self._selected_device_key(self.input_combo)
         self._settings["output"] = self._selected_device_key(self.output_combo)
         self._settings["baud"] = self._selected_baud()
+        self._settings["compress"] = bool(self.compress_var.get())
         try:
             path = _settings_path()
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1567,17 +1654,24 @@ class ModemApp:
         self._stop_test_tone()
 
         raw_len = len(text.encode("utf-8"))
+        wire_text = self.modem._wire_text(text)
+        wire_len = len(wire_text.encode("utf-8"))
         ok, error = self.modem.send_text(text)
         if ok:
             self.msg_var.set("")
             self._log(f"Вы: {text}", "user")
-            chunks = (raw_len + MAX_PAYLOAD - 1) // MAX_PAYLOAD
-            if chunks > 1:
-                est_sec = raw_len * 10 / self.modem.baud_rate * 1.6
+            if wire_len < raw_len:
                 self._log_system(
-                    f"Отправка: {raw_len} байт, {chunks} пакетов, ~{est_sec:.0f} с"
+                    f"Сжатие: {raw_len} → {wire_len} байт "
+                    f"({100 - wire_len * 100 // raw_len}% меньше)"
                 )
-            if raw_len > MAX_MESSAGE_BYTES:
+            chunks = (wire_len + MAX_PAYLOAD - 1) // MAX_PAYLOAD
+            if chunks > 1:
+                est_sec = wire_len * 10 / self.modem.baud_rate * 1.6
+                self._log_system(
+                    f"Отправка: {wire_len} байт, {chunks} пакетов, ~{est_sec:.0f} с"
+                )
+            if wire_len > MAX_MESSAGE_BYTES:
                 self._log_system(
                     f"Сообщение обрезано до {MAX_MESSAGE_BYTES} байт UTF-8"
                 )
@@ -1676,6 +1770,16 @@ def _self_test() -> int:
 
     try:
         devices = sd.query_devices()
+        # 0. Сжатие/распаковка текста
+        sample = ("Проверка сжатия текста. " * 20).strip()
+        packed = compress_text(sample)
+        if not packed.startswith(COMPRESS_PREFIX) or decompress_text(packed) != sample:
+            return fail("SELF-TEST COMPRESS FAILED", 7)
+        if decompress_text("обычный текст без сжатия") != "обычный текст без сжатия":
+            return fail("SELF-TEST COMPRESS PLAIN FAILED", 7)
+        if compress_text("коротко") != "коротко":
+            return fail("SELF-TEST COMPRESS SHORT FAILED", 7)
+
         payload = "Тест AFSK 123".encode("utf-8")
         long_text = ("Длинное сообщение для проверки фрагментации. " * 12).strip()
         for baud in SUPPORTED_BAUDS:
@@ -1714,7 +1818,9 @@ def _self_test() -> int:
                             state["expected"] = (seq + 1) & 0xFF
                             if not more:
                                 state["msgs"].append(
-                                    bytes(state["buf"]).decode("utf-8")
+                                    decompress_text(
+                                        bytes(state["buf"]).decode("utf-8")
+                                    )
                                 )
                                 state["buf"].clear()
                                 state["expected"] = 0
@@ -1744,7 +1850,7 @@ def _self_test() -> int:
                         lambda *args: None,
                         lambda kind, seq, ok: tx_controls.append((kind, seq, ok)),
                     )
-                    chunks = codec.split_chunks(long_text)
+                    chunks = codec.split_chunks(compress_text(long_text))
                     dropped = False
                     for i, chunk in enumerate(chunks):
                         seq = i & 0xFF
