@@ -1,4 +1,6 @@
 import argparse
+import json
+import os
 import queue
 import random
 import sys
@@ -27,6 +29,12 @@ CHANNEL_IDLE_S = 0.20
 
 TONE_FREQ = 1200.0
 TONE_AMP = 0.5
+
+
+def _settings_path() -> str:
+    """Путь к файлу с последними выбранными аудиоустройствами."""
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "AudioModemPC", "settings.json")
 
 MIN_TONE_MAG = 0.012
 START_RATIO = 1.30
@@ -1070,6 +1078,7 @@ class ModemApp:
         self.output_choices = []
         self._meter_level = 0.0
         self._out_meter_level = 0.0
+        self._settings = self._load_settings()
 
         self.debug_var = tk.BooleanVar(value=initial_debug)
         self.msg_var = tk.StringVar()
@@ -1097,6 +1106,7 @@ class ModemApp:
             devices_frame, state="readonly", width=60
         )
         self.input_combo.grid(row=0, column=1, sticky="ew", pady=3)
+        self.input_combo.bind("<<ComboboxSelected>>", self._on_device_selected)
 
         self.refresh_btn = ttk.Button(
             devices_frame, text="Обновить", command=self.refresh_devices
@@ -1110,6 +1120,7 @@ class ModemApp:
             devices_frame, state="readonly", width=60
         )
         self.output_combo.grid(row=1, column=1, sticky="ew", pady=3)
+        self.output_combo.bind("<<ComboboxSelected>>", self._on_device_selected)
 
         self.connect_btn = ttk.Button(
             devices_frame, text="Подключить", command=self.toggle_connection
@@ -1315,6 +1326,44 @@ class ModemApp:
         host_name = hostapis[device["hostapi"]]["name"]
         return f"[{index}] {device['name']} — {host_name}"
 
+    def _load_settings(self) -> dict:
+        try:
+            with open(_settings_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _selected_device_key(combo) -> str:
+        label = combo.get()
+        if "] " in label:
+            return label.split("] ", 1)[1]
+        return label
+
+    def _save_settings(self):
+        self._settings["input"] = self._selected_device_key(self.input_combo)
+        self._settings["output"] = self._selected_device_key(self.output_combo)
+        try:
+            path = _settings_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self._settings, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    def _on_device_selected(self, event=None):
+        self._save_settings()
+
+    def _pick_saved_position(self, choices, saved_key):
+        if not saved_key:
+            return None
+        for pos, (_, label) in enumerate(choices):
+            key = label.split("] ", 1)[1] if "] " in label else label
+            if key == saved_key:
+                return pos
+        return None
+
     def _pick_position(self, choices, preferred_index, keywords):
         if preferred_index is not None:
             for pos, (idx, _) in enumerate(choices):
@@ -1355,19 +1404,36 @@ class ModemApp:
         self.input_combo["values"] = [label for _, label in self.input_choices]
         self.output_combo["values"] = [label for _, label in self.output_choices]
 
+        saved_in_pos = None
+        saved_out_pos = None
+        if prev_in is None:
+            saved_in_pos = self._pick_saved_position(
+                self.input_choices, self._settings.get("input")
+            )
+        if prev_out is None:
+            saved_out_pos = self._pick_saved_position(
+                self.output_choices, self._settings.get("output")
+            )
+
         in_pref = prev_in if prev_in is not None else default_in
         out_pref = prev_out if prev_out is not None else default_out
 
-        in_pos = self._pick_position(
-            self.input_choices,
-            in_pref,
-            ("high definition", "realtek", "microphone", "микрофон", "usb"),
-        )
-        out_pos = self._pick_position(
-            self.output_choices,
-            out_pref,
-            ("high definition", "realtek", "speakers", "динамики", "headphones"),
-        )
+        if saved_in_pos is not None:
+            in_pos = saved_in_pos
+        else:
+            in_pos = self._pick_position(
+                self.input_choices,
+                in_pref,
+                ("high definition", "realtek", "microphone", "микрофон", "usb"),
+            )
+        if saved_out_pos is not None:
+            out_pos = saved_out_pos
+        else:
+            out_pos = self._pick_position(
+                self.output_choices,
+                out_pref,
+                ("high definition", "realtek", "speakers", "динамики", "headphones"),
+            )
 
         if in_pos is not None:
             self.input_combo.current(in_pos)
@@ -1420,6 +1486,7 @@ class ModemApp:
             return
 
         self._set_connected_ui(True)
+        self._save_settings()
         in_label = self.input_combo.get()
         out_label = self.output_combo.get()
         self._log_system(
@@ -1557,6 +1624,7 @@ class ModemApp:
 
     def on_close(self):
         try:
+            self._save_settings()
             self.modem.disconnect()
         finally:
             self.root.destroy()
