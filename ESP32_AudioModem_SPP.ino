@@ -26,7 +26,22 @@ const float freqMark  = 2400.0; // Логическая "1"
 uint8_t dacVolume = 45;
 
 #define SYNC_BYTE      0xD5
+#define SYNC_ACK       0xD6
+#define SYNC_NAK       0xD7
 #define MAX_PAYLOAD    120
+#define MAX_MESSAGE_BYTES 8192   // Максимальная длина одного сообщения (сборка из фрагментов)
+#define BT_TX_QUEUE_LEN   64     // Глубина очереди фрагментов на передачу
+#define ACK_TIMEOUT_MS    4000   // Ожидание ACK/NAK после отправки фрагмента
+#define TX_MAX_ATTEMPTS   5      // Максимум попыток отправки одного фрагмента
+#define CHANNEL_IDLE_MS   300    // Тишина в эфире перед началом передачи
+
+// Фрагмент сообщения для передачи в аудиоканал
+struct TxPacket {
+  uint8_t* data;
+  uint8_t len;
+  uint8_t seq;  // номер фрагмента в сообщении (0,1,2...)
+  bool more;    // true — это не последний фрагмент сообщения
+};
 
 // ================= ГЛОБАЛЬНЫЕ ОБЪЕКТЫ =================
 BluetoothSerial SerialBT;
@@ -58,12 +73,31 @@ uint8_t calcCRC8(const uint8_t* data, size_t len) {
   return crc;
 }
 
-void sendDebugToPhone(const String& msg) {
-  if (!debugMode) return;
+uint8_t calcFrameCRC8(uint8_t seq, uint8_t lenFlags, const uint8_t* data, size_t len) {
+  uint8_t crc = 0x00;
+  auto feed = [&](uint8_t v) {
+    crc ^= v;
+    for (uint8_t b = 0; b < 8; b++) {
+      crc = (crc & 0x80) ? ((crc << 1) ^ 0x07) : (crc << 1);
+    }
+  };
+  feed(seq);
+  feed(lenFlags);
+  for (size_t i = 0; i < len; i++) feed(data[i]);
+  return crc;
+}
+
+void sendStatusToPhone(const String& msg) {
   char* copy = strdup(msg.c_str());
+  if (copy == NULL) return;
   if (xQueueSend(debugToBtQueue, &copy, 0) != pdTRUE) {
     free(copy);
   }
+}
+
+void sendDebugToPhone(const String& msg) {
+  if (!debugMode) return;
+  sendStatusToPhone(msg);
 }
 
 // ================= ИНИЦИАЛИЗАЦИЯ АППАРАТНОГО DMA АЦП (20 кГц) =================
@@ -123,8 +157,7 @@ void sendAudioByte(uint8_t b, uint32_t &nextSampleUs) {
   sendAudioBit(1, nextSampleUs);
 }
 
-void transmitPacketToPC(const String& text) {
-  size_t len = text.length();
+void transmitPacketToPC(const uint8_t* payloadPtr, size_t len, bool more, uint8_t seq) {
   if (len == 0) return;
   if (len > MAX_PAYLOAD) len = MAX_PAYLOAD;
 
@@ -137,14 +170,32 @@ void transmitPacketToPC(const String& text) {
     sendAudioByte(0x55, nextSampleUs);
   }
 
+  uint8_t lenFlags = (uint8_t)len | (more ? 0x80 : 0x00);
   sendAudioByte(SYNC_BYTE, nextSampleUs);
-  sendAudioByte((uint8_t)len, nextSampleUs);
+  sendAudioByte(seq, nextSampleUs);
+  // Бит 7 байта длины = признак "продолжение следует"
+  sendAudioByte(lenFlags, nextSampleUs);
 
-  const uint8_t* payloadPtr = (const uint8_t*)text.c_str();
   for (size_t i = 0; i < len; i++) {
     sendAudioByte(payloadPtr[i], nextSampleUs);
   }
-  sendAudioByte(calcCRC8(payloadPtr, len), nextSampleUs);
+  sendAudioByte(calcFrameCRC8(seq, lenFlags, payloadPtr, len), nextSampleUs);
+
+  sendAudioBit(1, nextSampleUs);
+  dacWrite(DAC_TX_PIN, 128);
+}
+
+// Короткий управляющий кадр: [0x55 x2][тип][seq][CRC8(seq)]
+void sendControlFrame(uint8_t type, uint8_t seq) {
+  txPhase = 0.0;
+  txSampleTick = 0;
+  uint32_t nextSampleUs = micros();
+
+  sendAudioByte(0x55, nextSampleUs);
+  sendAudioByte(0x55, nextSampleUs);
+  sendAudioByte(type, nextSampleUs);
+  sendAudioByte(seq, nextSampleUs);
+  sendAudioByte(calcCRC8(&seq, 1), nextSampleUs);
 
   sendAudioBit(1, nextSampleUs);
   dacWrite(DAC_TX_PIN, 128);
@@ -192,17 +243,33 @@ void audioDspTask(void* pvParameters) {
   uint32_t writeIdx = 0;
   uint32_t readIdx = 0;
 
-  enum RxState { WAIT_SYNC, WAIT_LEN, READ_PAYLOAD, READ_CRC };
+  enum RxState { WAIT_SYNC, WAIT_SEQ, WAIT_LEN, READ_PAYLOAD, READ_CRC, CTRL_SEQ, CTRL_CRC };
   RxState rxState = WAIT_SYNC;
+  uint8_t rxSeq = 0;
+  uint8_t rxLenFlags = 0;
   uint8_t expectedLen = 0;
+  bool expectMore = false;
   uint8_t rxBuf[MAX_PAYLOAD + 1];
   uint8_t rxIdx = 0;
+  uint8_t expectedSeq = 0;     // Ожидаемый номер следующего фрагмента сообщения
+  String rxMsgBuf = "";        // Накопитель фрагментов одного сообщения
+  uint8_t ctrlType = 0;
+  uint8_t ctrlSeq = 0;
+  uint8_t pendingCtrlType = 0; // Отложенная отправка ACK/NAK
+  uint8_t pendingCtrlSeq = 0;
+
+  // Состояние ARQ-передатчика (ESP32 -> ПК)
+  TxPacket txCur = { NULL, 0, 0, false };
+  bool txHasCur = false;
+  bool txWaitingAck = false;
+  uint8_t txAttempts = 0;
+  uint32_t txDeadlineMs = 0;
+  uint32_t txNextAttemptMs = 0;
 
   String byteDump = "";
   uint16_t burstPeak = 0;
   uint32_t lastSoundMs = 0;
 
-  char* txMsgPtr = NULL;
   uint32_t toneNextSampleUs = micros();
 
   uint8_t dmaRaw[512];
@@ -216,25 +283,76 @@ void audioDspTask(void* pvParameters) {
     return countZeroCrossings(slice, RX_CORE);
   };
 
-  while (true) {
-    if (xQueueReceive(btToAudioQueue, &txMsgPtr, 0) == pdTRUE) {
-      if (txMsgPtr != NULL) {
-        transmitPacketToPC(String(txMsgPtr));
-        free(txMsgPtr);
-        while (adc_continuous_read(adcHandle, dmaRaw, sizeof(dmaRaw), &bytesRead, 0) == ESP_OK) {}
-        writeIdx = readIdx = 0;
-        byteDump = "";
-        burstPeak = 0;
-        rxState = WAIT_SYNC;
-      }
-    }
+  auto flushRxPath = [&]() {
+    while (adc_continuous_read(adcHandle, dmaRaw, sizeof(dmaRaw), &bytesRead, 0) == ESP_OK) {}
+    writeIdx = readIdx = 0;
+    byteDump = "";
+    burstPeak = 0;
+    rxState = WAIT_SYNC;
+  };
 
+  while (true) {
     if (testToneActive) {
       sendAudioBit(0, toneNextSampleUs);
       while (adc_continuous_read(adcHandle, dmaRaw, sizeof(dmaRaw), &bytesRead, 0) == ESP_OK) {}
       continue;
     } else {
       toneNextSampleUs = micros();
+    }
+
+    // 0. Отправка отложенной квитанции ACK/NAK (полудуплекс: только когда не передаём)
+    if (pendingCtrlType != 0 && !setupMode) {
+      uint8_t type = pendingCtrlType;
+      uint8_t seq = pendingCtrlSeq;
+      pendingCtrlType = 0;
+      flushRxPath();
+      sendControlFrame(type, seq);
+      lastSoundMs = millis(); // выдержать паузу перед возможной передачей данных
+    }
+
+    // 1. ARQ-передатчик: таймаут ожидания ACK
+    if (txHasCur && txWaitingAck && (int32_t)(millis() - txDeadlineMs) >= 0) {
+      txWaitingAck = false;
+      txNextAttemptMs = millis() + random(150, 450);
+      sendDebugToPhone("ARQ:TIMEOUT seq=" + String(txCur.seq));
+    }
+
+    // 2. ARQ-передатчик: взять новый фрагмент из очереди
+    if (!txHasCur && !txWaitingAck && !setupMode && !testToneActive) {
+      TxPacket pkt;
+      if (xQueueReceive(btToAudioQueue, &pkt, 0) == pdTRUE && pkt.data != NULL) {
+        txCur = pkt;
+        txHasCur = true;
+        txAttempts = 0;
+        txNextAttemptMs = millis();
+      }
+    }
+
+    // 3. ARQ-передатчик: отправка/повтор фрагмента при тишине в канале
+    bool channelIdle = (burstPeak == 0) && ((millis() - lastSoundMs) >= CHANNEL_IDLE_MS);
+    if (txHasCur && !txWaitingAck && !setupMode && !testToneActive &&
+        (int32_t)(millis() - txNextAttemptMs) >= 0 && channelIdle) {
+      if (txAttempts >= TX_MAX_ATTEMPTS) {
+        bool curMore = txCur.more;
+        free(txCur.data);
+        txCur.data = NULL;
+        txHasCur = false;
+        if (curMore) {
+          // Отбросить оставшиеся фрагменты этого сообщения
+          TxPacket drop;
+          while (xQueueReceive(btToAudioQueue, &drop, 0) == pdTRUE) {
+            if (drop.data != NULL) free(drop.data);
+            if (!drop.more) break;
+          }
+        }
+        sendStatusToPhone("ERR:TX_FAIL");
+      } else {
+        txAttempts++;
+        flushRxPath();
+        transmitPacketToPC(txCur.data, txCur.len, txCur.more, txCur.seq);
+        txWaitingAck = true;
+        txDeadlineMs = millis() + ACK_TIMEOUT_MS;
+      }
     }
 
     if (burstPeak > 0 && (millis() - lastSoundMs > 250)) {
@@ -253,7 +371,7 @@ void audioDspTask(void* pvParameters) {
       rxState = WAIT_SYNC;
     }
 
-    // 1. Чтение DMA-сэмплов (20 000 Гц)
+    // 4. Чтение DMA-сэмплов (20 000 Гц)
     if (adc_continuous_read(adcHandle, dmaRaw, sizeof(dmaRaw), &bytesRead, 5) == ESP_OK) {
       uint32_t numSamples = bytesRead / SOC_ADC_DIGI_RESULT_BYTES;
       adc_digi_output_data_t *samplesPtr = (adc_digi_output_data_t *)dmaRaw;
@@ -283,8 +401,9 @@ void audioDspTask(void* pvParameters) {
       readIdx = writeIdx - FRAME_SAMPLES;
     }
 
-    // 2. Поиск старт-бита и декодирование по пересечениям нуля
-    while (!setupMode && (writeIdx - readIdx) >= (uint32_t)(FRAME_SAMPLES + 20)) {
+    // 5. Поиск старт-бита и декодирование по пересечениям нуля
+    while (!setupMode && pendingCtrlType == 0 &&
+           (writeIdx - readIdx) >= (uint32_t)(FRAME_SAMPLES + 20)) {
       int zcStart = getCrossingsAt(readIdx + RX_TRIM);
 
       if (zcStart >= 4 && zcStart <= 8) {
@@ -323,26 +442,105 @@ void audioDspTask(void* pvParameters) {
 
             switch (rxState) {
               case WAIT_SYNC:
-                if (byteVal == SYNC_BYTE) rxState = WAIT_LEN;
+                if (byteVal == SYNC_BYTE) {
+                  rxState = WAIT_SEQ;
+                } else if (byteVal == SYNC_ACK || byteVal == SYNC_NAK) {
+                  ctrlType = byteVal;
+                  rxState = CTRL_SEQ;
+                }
                 break;
-              case WAIT_LEN:
-                if (byteVal > 0 && byteVal <= MAX_PAYLOAD) {
-                  expectedLen = byteVal;
+
+              case WAIT_SEQ:
+                rxSeq = byteVal;
+                rxState = WAIT_LEN;
+                break;
+
+              case WAIT_LEN: {
+                rxLenFlags = byteVal;
+                bool more = (byteVal & 0x80) != 0;
+                uint8_t lenVal = byteVal & 0x7F;
+                if (lenVal > 0 && lenVal <= MAX_PAYLOAD) {
+                  expectedLen = lenVal;
+                  expectMore = more;
                   rxIdx = 0;
                   rxState = READ_PAYLOAD;
                 } else {
+                  pendingCtrlType = SYNC_NAK;
+                  pendingCtrlSeq = expectedSeq;
                   rxState = WAIT_SYNC;
                 }
                 break;
+              }
+
               case READ_PAYLOAD:
                 rxBuf[rxIdx++] = byteVal;
                 if (rxIdx >= expectedLen) rxState = READ_CRC;
                 break;
+
               case READ_CRC: {
-                if (calcCRC8(rxBuf, expectedLen) == byteVal) {
-                  rxBuf[expectedLen] = '\0';
-                  char* rxCopy = strdup((char*)rxBuf);
-                  xQueueSend(audioToBtQueue, &rxCopy, 0);
+                uint8_t crcCalc = calcFrameCRC8(rxSeq, rxLenFlags, rxBuf, expectedLen);
+                if (crcCalc == byteVal) {
+                  if (rxSeq == 0) {
+                    // Начало нового сообщения — сбрасываем незавершённый буфер
+                    rxMsgBuf = "";
+                    expectedSeq = 0;
+                  }
+                  if (rxSeq == expectedSeq) {
+                    if (rxMsgBuf.length() + expectedLen <= MAX_MESSAGE_BYTES) {
+                      rxBuf[expectedLen] = '\0';
+                      rxMsgBuf += (char*)rxBuf;
+                      expectedSeq = (uint8_t)(rxSeq + 1);
+                      if (!expectMore) {
+                        char* rxCopy = strdup(rxMsgBuf.c_str());
+                        if (rxCopy != NULL) {
+                          if (xQueueSend(audioToBtQueue, &rxCopy, 0) != pdTRUE) free(rxCopy);
+                        }
+                        rxMsgBuf = "";
+                        expectedSeq = 0;
+                      }
+                      pendingCtrlType = SYNC_ACK;
+                      pendingCtrlSeq = rxSeq;
+                    } else {
+                      rxMsgBuf = "";
+                      expectedSeq = 0;
+                      pendingCtrlType = SYNC_NAK;
+                      pendingCtrlSeq = 0;
+                    }
+                  } else if (expectedSeq != 0 && rxSeq == (uint8_t)(expectedSeq - 1)) {
+                    // Дубликат уже принятого фрагмента (наш ACK потерялся)
+                    pendingCtrlType = SYNC_ACK;
+                    pendingCtrlSeq = rxSeq;
+                  } else {
+                    pendingCtrlType = SYNC_NAK;
+                    pendingCtrlSeq = expectedSeq;
+                  }
+                } else {
+                  pendingCtrlType = SYNC_NAK;
+                  pendingCtrlSeq = expectedSeq;
+                }
+                rxState = WAIT_SYNC;
+                break;
+              }
+
+              case CTRL_SEQ:
+                ctrlSeq = byteVal;
+                rxState = CTRL_CRC;
+                break;
+
+              case CTRL_CRC: {
+                if (calcCRC8(&ctrlSeq, 1) == byteVal && txWaitingAck && txHasCur) {
+                  if (ctrlType == SYNC_ACK && ctrlSeq == txCur.seq) {
+                    bool wasLast = !txCur.more;
+                    free(txCur.data);
+                    txCur.data = NULL;
+                    txHasCur = false;
+                    txWaitingAck = false;
+                    if (wasLast) sendStatusToPhone("OK:SENT");
+                  } else if (ctrlType == SYNC_NAK && ctrlSeq == txCur.seq) {
+                    txWaitingAck = false;
+                    txNextAttemptMs = millis() + random(150, 450);
+                    sendDebugToPhone("ARQ:NAK seq=" + String(ctrlSeq));
+                  }
                 }
                 rxState = WAIT_SYNC;
                 break;
@@ -409,8 +607,37 @@ void handleCommand(String cmd) {
   } 
   else {
     if (cmd.startsWith("DATA:")) cmd = cmd.substring(5);
-    char* msgCopy = strdup(cmd.c_str());
-    xQueueSend(btToAudioQueue, &msgCopy, 0);
+    size_t total = cmd.length();
+    if (total == 0) return;
+    if (total > MAX_MESSAGE_BYTES) {
+      SerialBT.println("ERR:TOO_LONG");
+      return;
+    }
+    size_t chunks = (total + MAX_PAYLOAD - 1) / MAX_PAYLOAD;
+    if (uxQueueSpacesAvailable(btToAudioQueue) < chunks) {
+      SerialBT.println("ERR:BUSY");
+      return;
+    }
+    const uint8_t* raw = (const uint8_t*)cmd.c_str();
+    uint8_t seq = 0;
+    for (size_t off = 0; off < total; off += MAX_PAYLOAD) {
+      size_t len = total - off;
+      if (len > MAX_PAYLOAD) len = MAX_PAYLOAD;
+      bool more = (off + len) < total;
+      uint8_t* copy = (uint8_t*)malloc(len);
+      if (copy == NULL) {
+        SerialBT.println("ERR:NO_MEM");
+        break;
+      }
+      memcpy(copy, raw + off, len);
+      TxPacket pkt = { copy, (uint8_t)len, seq, more };
+      seq++;
+      if (xQueueSend(btToAudioQueue, &pkt, 0) != pdTRUE) {
+        free(copy);
+        SerialBT.println("ERR:BUSY");
+        break;
+      }
+    }
   }
 }
 
@@ -447,7 +674,7 @@ void setup() {
   prefs.begin("modem", false);
   dacVolume = prefs.getUChar("vol", 45);
 
-  btToAudioQueue = xQueueCreate(10, sizeof(char*));
+  btToAudioQueue = xQueueCreate(BT_TX_QUEUE_LEN, sizeof(TxPacket));
   audioToBtQueue = xQueueCreate(10, sizeof(char*));
   debugToBtQueue = xQueueCreate(10, sizeof(char*));
 
