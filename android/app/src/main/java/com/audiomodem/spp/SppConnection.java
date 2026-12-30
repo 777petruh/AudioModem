@@ -97,8 +97,20 @@ public final class SppConnection {
         try {
             while (!closed.get()) {
                 String line = writeQueue.take();
-                out.write(line.getBytes(StandardCharsets.UTF_8));
-                out.flush();
+                byte[] data = line.getBytes(StandardCharsets.UTF_8);
+                // ESP32 (Arduino BluetoothSerial) имеет RX-очередь 512 байт; при залповой
+                // отправке длинной строки она переполняется и байты теряются. Пишем кусками
+                // с паузами, чтобы ESP32 успевала вычитывать очередь (loopTask).
+                final int chunk = 96;
+                final int pauseMs = 12;
+                for (int off = 0; off < data.length; off += chunk) {
+                    int len = Math.min(chunk, data.length - off);
+                    out.write(data, off, len);
+                    out.flush();
+                    if (off + len < data.length) {
+                        Thread.sleep(pauseMs);
+                    }
+                }
             }
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();

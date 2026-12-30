@@ -62,6 +62,24 @@ public class ProtocolTest {
     }
 
     @Test
+    public void sharedTextDropsLinks() {
+        assertEquals("Заголовок статьи", SharedTextUtil.stripLinks("Заголовок статьи\nhttps://example.com/news/123"));
+        assertEquals("Заголовок", SharedTextUtil.stripLinks("Заголовок https://youtu.be/abc123"));
+        assertEquals("Только текст", SharedTextUtil.stripLinks("https://example.com/a www.example.org/b Только текст"));
+        assertEquals("", SharedTextUtil.stripLinks("https://example.com/only-link"));
+        // Дробные числа и домены без пути не считаются ссылками
+        assertEquals("Цена 6.78/шт у GSMArena.com", SharedTextUtil.stripLinks("Цена 6.78/шт у GSMArena.com"));
+    }
+
+    @Test
+    public void normalizeReplacesLineBreaks() {
+        assertEquals("строка1 строка2", ModemService.normalizeForWire("строка1\nстрока2"));
+        assertEquals("строка1 строка2", ModemService.normalizeForWire("строка1\r\n\r\nстрока2"));
+        assertEquals("a b c", ModemService.normalizeForWire("  a\n b\n\nc  "));
+        assertEquals("", ModemService.normalizeForWire("\n\n"));
+    }
+
+    @Test
     public void compressionRoundTripAndOnlyWhenSmaller() {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 20; i++) sb.append("Проверка сжатия текста. ");

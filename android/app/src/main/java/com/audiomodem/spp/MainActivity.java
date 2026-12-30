@@ -152,8 +152,19 @@ public class MainActivity extends AppCompatActivity implements ModemService.List
         if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
         CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
         if (shared == null) return;
-        String text = shared.toString();
-        if (text.isEmpty()) return;
+        String original = shared.toString();
+        if (original.isEmpty()) return;
+        // Ссылки убираем: нужен только текст. Если после чистки ничего не осталось,
+        // пробуем заголовок из EXTRA_SUBJECT.
+        String text = SharedTextUtil.stripLinks(original);
+        if (text.isEmpty()) {
+            CharSequence subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT);
+            if (subject != null) text = SharedTextUtil.stripLinks(subject.toString());
+        }
+        if (text.isEmpty()) {
+            toast(getString(R.string.share_link_only));
+            return;
+        }
         editMessage.setText(text);
         editMessage.setSelection(editMessage.getText().length());
         if (tabLayout != null && tabLayout.getTabAt(0) != null) {
@@ -270,10 +281,13 @@ public class MainActivity extends AppCompatActivity implements ModemService.List
             @Override
             public void afterTextChanged(Editable s) {
                 String text = s.toString();
-                int bytes = text.getBytes(StandardCharsets.UTF_8).length;
-                String compressed = TextCompression.compress(text);
+                // Для отправки переводы строк заменяются пробелом (протокол строковый),
+                // поэтому и размер считаем по нормализованному тексту.
+                String wireText = ModemService.normalizeForWire(text);
+                int bytes = wireText.getBytes(StandardCharsets.UTF_8).length;
+                String compressed = TextCompression.compress(wireText);
                 int wireBytes = compressed.getBytes(StandardCharsets.UTF_8).length;
-                boolean compressedOn = !compressed.equals(text);
+                boolean compressedOn = !compressed.equals(wireText);
                 String label = bytes + " / " + ModemProtocol.MAX_MESSAGE_BYTES + " байт UTF-8";
                 if (compressedOn) label += " → сжато " + wireBytes + " байт";
                 textByteCount.setText(label);

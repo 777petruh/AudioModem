@@ -364,34 +364,37 @@ public class ModemService extends Service {
 
     /**
      * Отправить текстовое сообщение на ПК через ESP32.
-     * Многострочный текст отправляется как несколько отдельных сообщений (протокол строковый).
+     * Переходы строк не разрывают сообщение на несколько: протокол ESP32 строковый (\n —
+     * разделитель команд), поэтому переводы строк заменяются на пробел, и текст уходит
+     * одним сообщением целиком.
      */
     public int sendMessage(String text) {
         SppConnection conn = connection;
         if (conn == null || !state.connected) return SEND_NOT_CONNECTED;
         if (text == null) return SEND_EMPTY;
-        String[] lines = text.split("\\r?\\n");
-        int sent = 0;
+        // Заменяем переводы строк (в т.ч. \r\n) на пробел; пустые строки схлопываются.
+        String line = normalizeForWire(text);
+        if (line.isEmpty()) return SEND_EMPTY;
+
+        // Сжатие применяется, только если оно уменьшает размер (см. TextCompression).
+        String payload = TextCompression.compress(line);
+        byte[] wireBytes = payload.getBytes(StandardCharsets.UTF_8);
+        if (wireBytes.length > ModemProtocol.MAX_MESSAGE_BYTES) return SEND_TOO_LONG;
         boolean usePrefix = prefs.getBoolean("data_prefix", true);
-        for (String raw : lines) {
-            String line = raw;
-            // Перевод строки внутри сообщения невозможен — заменяем на пробел, если строка не пустая.
-            if (line.trim().isEmpty()) continue;
-            // Сжатие применяется, только если оно уменьшает размер (см. TextCompression).
-            String payload = TextCompression.compress(line);
-            byte[] wireBytes = payload.getBytes(StandardCharsets.UTF_8);
-            if (wireBytes.length > ModemProtocol.MAX_MESSAGE_BYTES) return SEND_TOO_LONG;
-            String wire = (usePrefix ? "DATA:" : "") + payload;
-            conn.sendLine(wire);
-            LogStore.get().add(new LogEntry(System.currentTimeMillis(), LogEntry.KIND_USER,
-                    line, wire, true));
-            state.txState = TX_SENDING;
-            state.lastError = "";
-            sent++;
-        }
-        if (sent == 0) return SEND_EMPTY;
+        String wire = (usePrefix ? "DATA:" : "") + payload;
+        conn.sendLine(wire);
+        LogStore.get().add(new LogEntry(System.currentTimeMillis(), LogEntry.KIND_USER,
+                line, wire, true));
+        state.txState = TX_SENDING;
+        state.lastError = "";
         notifyChanged();
         return SEND_OK;
+    }
+
+    /** Подготовка многострочного текста к отправке: переводы строк → один пробел. */
+    public static String normalizeForWire(String text) {
+        if (text == null) return "";
+        return text.replaceAll("\\s+", " ").trim();
     }
 
     /** Количество байт UTF-8 в тексте (для индикации лимита). */

@@ -68,4 +68,5 @@
     <string name="resend">Повторить отправку</string>
     <string name="copied">Скопировано</string>
     <string name="shared_inserted">Текст вставлен в поле ввода</string>
+    <string name="share_link_only">В переданном тексте только ссылка — вставлять нечего</string>
 </resources>
