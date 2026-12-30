@@ -1,7 +1,9 @@
 import argparse
 import queue
+import random
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 from datetime import datetime
@@ -14,7 +16,17 @@ SAMPLE_RATES = (48000, 44100)
 FREQ_SPACE = 1200.0
 FREQ_MARK = 2400.0
 SYNC_BYTE = 0xD5
+SYNC_ACK = 0xD6
+SYNC_NAK = 0xD7
 MAX_PAYLOAD = 120
+MAX_MESSAGE_BYTES = 8192
+
+ACK_TIMEOUT_S = 3.5
+TX_MAX_ATTEMPTS = 5
+CHANNEL_IDLE_S = 0.20
+
+TONE_FREQ = 1200.0
+TONE_AMP = 0.5
 
 MIN_TONE_MAG = 0.012
 START_RATIO = 1.30
@@ -55,6 +67,16 @@ class ModemCodec:
             -2j * np.pi * FREQ_MARK * n_core / self.sample_rate
         ).astype(np.complex64)
 
+        # Опоры для быстрого скользящего поиска (свёртка)
+        self._conv_ref_space = self.ref_space_full[::-1].astype(np.complex64)
+        self._conv_ref_mark = self.ref_mark_full[::-1].astype(np.complex64)
+        self._conv_space_core = self.ref_space_core[::-1].astype(np.complex64)
+        self._conv_mark_core = self.ref_mark_core[::-1].astype(np.complex64)
+        self._sum_core_space = complex(np.sum(self.ref_space_core))
+        self._sum_core_mark = complex(np.sum(self.ref_mark_core))
+        self._sum_ref_space = complex(np.sum(self.ref_space_full))
+        self._sum_ref_mark = complex(np.sum(self.ref_mark_full))
+
     def mag_full(self, samples: np.ndarray) -> tuple[float, float]:
         x = np.asarray(samples, dtype=np.float32)
         if len(x) != self.samples_bit:
@@ -74,20 +96,32 @@ class ModemCodec:
         m1 = abs(np.dot(x, self.ref_mark_core)) / self.core_len
         return float(m0), float(m1)
 
-    def encode_payload(self, text: str) -> bytes:
+    def slide_mag_full(self, samples: np.ndarray):
+        """Векторизованный mag_full для всех позиций окна.
+
+        Возвращает (m0, m1) — массивы длиной len(samples) - samples_bit + 1.
+        Используется при поиске синхробайта, чтобы не гонять numpy-вызовы
+        на каждую позицию (иначе колбэк не успевает за аудиопотоком).
+        """
+        x = np.asarray(samples, dtype=np.float32)
+        sb = self.samples_bit
+        n = len(x) - sb + 1
+        if n <= 0:
+            return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+        csum = np.concatenate(([0.0], np.cumsum(x, dtype=np.float64)))
+        means = (csum[sb:] - csum[:-sb]) / sb
+        corr0 = np.convolve(x, self._conv_ref_space, mode="valid")
+        corr1 = np.convolve(x, self._conv_ref_mark, mode="valid")
+        m0 = np.abs(corr0 - means * self._sum_ref_space) / sb
+        m1 = np.abs(corr1 - means * self._sum_ref_mark) / sb
+        return m0.astype(np.float32), m1.astype(np.float32)
+
+    def split_chunks(self, text: str) -> list[bytes]:
         raw = text.strip().encode("utf-8")
         if not raw:
-            return b""
-        if len(raw) <= MAX_PAYLOAD:
-            return raw
-        raw = raw[:MAX_PAYLOAD]
-        while raw:
-            try:
-                raw.decode("utf-8")
-                break
-            except UnicodeDecodeError:
-                raw = raw[:-1]
-        return raw
+            return []
+        raw = raw[:MAX_MESSAGE_BYTES]
+        return [raw[i:i + MAX_PAYLOAD] for i in range(0, len(raw), MAX_PAYLOAD)]
 
     def _generate_bit(self, bit_val: int, phase: float) -> tuple[np.ndarray, float]:
         freq = FREQ_MARK if bit_val else FREQ_SPACE
@@ -97,19 +131,7 @@ class ModemCodec:
         new_phase = (phase + 2.0 * np.pi * freq * duration) % (2.0 * np.pi)
         return samples.astype(np.float32), new_phase
 
-    def build_signal(self, payload: bytes, append_silence: bool = True) -> np.ndarray:
-        if not payload:
-            raise ValueError("Empty payload")
-        if len(payload) > MAX_PAYLOAD:
-            raise ValueError("Payload too long")
-        crc = calc_crc8(payload)
-        frame = (
-            b"\x55" * 6
-            + bytes([SYNC_BYTE, len(payload)])
-            + payload
-            + bytes([crc])
-        )
-
+    def _encode_frame(self, frame: bytes, append_silence: bool) -> np.ndarray:
         chunks = []
         phase = 0.0
         for byte in frame:
@@ -127,24 +149,67 @@ class ModemCodec:
             chunks.append(np.zeros(int(self.sample_rate * 0.25), dtype=np.float32))
         return np.concatenate(chunks)
 
+    def build_signal(
+        self,
+        payload: bytes,
+        seq: int = 0,
+        more: bool = False,
+        append_silence: bool = True,
+    ) -> np.ndarray:
+        if not payload:
+            raise ValueError("Empty payload")
+        if len(payload) > MAX_PAYLOAD:
+            raise ValueError("Payload too long")
+        seq &= 0xFF
+        length_byte = len(payload) | (0x80 if more else 0x00)
+        crc = calc_crc8(bytes([seq, length_byte]) + payload)
+        frame = (
+            b"\x55" * 6
+            + bytes([SYNC_BYTE, seq, length_byte])
+            + payload
+            + bytes([crc])
+        )
+        return self._encode_frame(frame, append_silence)
+
+    def build_control_frame(
+        self, kind: int, seq: int, append_silence: bool = True
+    ) -> np.ndarray:
+        seq &= 0xFF
+        crc = calc_crc8(bytes([seq]))
+        frame = b"\x55\x55" + bytes([kind, seq, crc])
+        return self._encode_frame(frame, append_silence)
+
 
 class FrameDecoder:
-    def __init__(self, codec: ModemCodec, on_message, on_debug=None):
+    """Покадровый AFSK-декодер с посимвольной (UART-style) синхронизацией.
+
+    Каждый байт начинается со старт-бита (SPACE, 1200 Гц) и заканчивается
+    стоп-битом (MARK, 2400 Гц). Старт-бит каждого байта заново ищется в
+    начале буфера, поэтому дрейф часов (12 кГц ЦАП ESP32 против 48 кГц
+    звуковой карты) не накапливается по длине пакета — а в v2 именно это
+    портило длинные 120-байтные фрагменты: окно пика старт-бита съезжало к
+    концу кадра и один из битов решался неверно.
+    """
+
+    def __init__(self, codec: ModemCodec, on_data, on_control=None, on_debug=None):
         self.codec = codec
-        self.on_message = on_message
+        self.on_data = on_data
+        self.on_control = on_control
         self.on_debug = on_debug
-        self.step_search = max(1, codec.samples_bit // 40)
+        self.samples_bit = codec.samples_bit
         self.frame_samples = codec.samples_bit * 10
         self.ring = np.zeros(0, dtype=np.float32)
         self.silence_samples = 0
         self.state = "WAIT_SYNC"
+        self.seq = 0
+        self.len_flags = 0
         self.expected_len = 0
+        self.more = False
+        self.ctrl_type = 0
+        self.ctrl_seq = 0
         self.rx_buf = bytearray()
         self.frame_bytes = bytearray()
         self.preamble_bytes = bytearray()
-        self.searching_peak = False
-        self.best_diff = 0.0
-        self.declining_steps = 0
 
     def _emit_debug(self, text: str):
         if self.on_debug is not None:
@@ -152,7 +217,12 @@ class FrameDecoder:
 
     def _reset_frame(self):
         self.state = "WAIT_SYNC"
+        self.seq = 0
+        self.len_flags = 0
         self.expected_len = 0
+        self.more = False
+        self.ctrl_type = 0
+        self.ctrl_seq = 0
         self.rx_buf.clear()
         self.frame_bytes.clear()
         self.preamble_bytes.clear()
@@ -160,9 +230,6 @@ class FrameDecoder:
     def reset(self):
         self.ring = np.zeros(0, dtype=np.float32)
         self.silence_samples = 0
-        self.searching_peak = False
-        self.best_diff = 0.0
-        self.declining_steps = 0
         self._reset_frame()
 
     def feed(self, samples: np.ndarray):
@@ -173,7 +240,7 @@ class FrameDecoder:
         if block_rms < SILENCE_RMS:
             self.silence_samples += len(samples)
             if self.silence_samples > int(self.codec.sample_rate * 0.20):
-                if len(self.ring) > 0 or self.state != "WAIT_SYNC" or self.searching_peak:
+                if len(self.ring) > 0 or self.state != "WAIT_SYNC":
                     self.reset()
             return
 
@@ -181,31 +248,324 @@ class FrameDecoder:
         self.ring = np.concatenate((self.ring, samples))
         self._process_ring()
 
-    def _try_decode_byte(self) -> bool:
-        codec = self.codec
-        sb = codec.samples_bit
-        value = 0
-        valid = True
+    def _decode_at_exact(self, pos: int):
+        """Декодировать байт с началом старт-бита ровно в pos.
 
+        Сначала проверяется стоп-бит (MARK): это отсекает ложные срабатывания
+        на сплошном SPACE-тоне за одну операцию. Возвращает (value, pos)
+        или None.
+        """
+        codec = self.codec
+        sb = self.samples_bit
+        ring = self.ring
+        frame = self.frame_samples
+        if pos < 0 or pos + frame > len(ring):
+            return None
+        s0, s1 = codec.mag_core(ring[pos + 9 * sb:pos + 10 * sb])
+        if s1 <= s0 * STOP_RATIO:
+            return None
+        value = 0
         for bit_idx in range(8):
-            pos = (bit_idx + 1) * sb
-            b0, b1 = codec.mag_core(self.ring[pos:pos + sb])
+            p = pos + (bit_idx + 1) * sb
+            b0, b1 = codec.mag_core(ring[p:p + sb])
             if (b0 + b1) < MIN_TONE_MAG * 0.7:
-                valid = False
-                break
+                return None
             if b1 > b0:
                 value |= 1 << bit_idx
+        return value, pos
 
-        if not valid:
-            return False
+    def _refine_start(self, center: int, half: int):
+        """Уточнить начало старт-бита около center.
 
-        stop_pos = 9 * sb
-        stop0, stop1 = codec.mag_core(self.ring[stop_pos:stop_pos + sb])
-        if stop1 <= stop0 * STOP_RATIO:
-            return False
+        Возвращает (value, pos) или None.
 
-        self._handle_byte(value)
-        return True
+        Критерий симметричный:
+
+            score(pos) = (m0_start - m1_start) + (m1_stop - m0_stop)
+
+        где stop — окно на 9 бит правее старт-бита. Перед старт-битом всегда
+        идёт стоп-бит (MARK), поэтому оба слагаемых имеют максимум ровно на
+        истинной границе байта [T-trim, T+trim]. Одного только SPACE-старт-бита
+        недостаточно: для байта 0x00 или 0x31, оканчивающегося нулями,
+        SPACE-плато продолжается вправо, и граница байта «уезжает» — все
+        следующие байты читаются со сдвигом (0x31 -> 0x8A/0x4C).
+        Берём центр плато максимума.
+        """
+        codec = self.codec
+        sb = self.samples_bit
+        trim = codec.trim
+        ring = self.ring
+        frame = self.frame_samples
+        lo = max(0, center - half)
+        hi = min(len(ring) - frame, center + half)
+        if hi < lo:
+            return None
+        seg_hi = hi + 10 * sb
+        if seg_hi > len(ring):
+            return None
+        m0, m1 = codec.slide_mag_full(ring[lo:seg_hi])
+        npos = hi - lo + 1
+        if len(m0) < npos or len(m0) < 9 * sb + npos:
+            return None
+        stop = 9 * sb
+        s0, s1 = m0[:npos], m1[:npos]
+        t0, t1 = m0[stop:stop + npos], m1[stop:stop + npos]
+        valid = (s0 + s1) > MIN_TONE_MAG
+        valid &= s0 > s1
+        valid &= t1 > t0 * STOP_RATIO
+        score = np.where(valid, (s0 - s1) + (t1 - t0), -1.0)
+        best = float(score.max())
+        if best <= 0.0:
+            return None
+        tol = best * 0.05
+        idx = np.flatnonzero(score >= best - tol)
+        if len(idx) == 0:
+            return None
+        # Непрерывный участок плато, содержащий максимум
+        peak = int(np.argmax(score))
+        peak_pos = int(np.searchsorted(idx, peak))
+        li = peak_pos
+        while li > 0 and idx[li - 1] == idx[li] - 1:
+            li -= 1
+        ri = peak_pos
+        while ri < len(idx) - 1 and idx[ri + 1] == idx[ri] + 1:
+            ri += 1
+        p_lo = lo + int(idx[li])
+        p_hi = lo + int(idx[ri])
+        clipped_left = p_lo <= lo
+        clipped_right = p_hi >= hi
+        if clipped_left and clipped_right:
+            pos = (lo + hi) // 2
+        elif clipped_left:
+            pos = p_hi - trim
+        elif clipped_right:
+            pos = p_lo + trim
+        else:
+            pos = (p_lo + p_hi) // 2
+        pos = max(0, min(pos, len(ring) - frame))
+
+        # Оценка по плато может промахнуться на десяток сэмплов из-за
+        # межсимвольной интерференции (RC-фильтр) и фоновых помех (50/100/240 Гц).
+        # Поэтому перебираем все позиции окна [lo..hi] и берём ту, где все
+        # 8 бит и стоп-бит читаются с максимальным минимальным запасом
+        # (|m1 - m0|). Делается векторизованно: одна свёртка на всё окно.
+        best_res = None
+        best_margin = -1.0
+        win = self._scan_margins(lo, hi, center)
+        if win is not None:
+            best_margin, idx = win
+            q = lo + idx
+            res, margin = self._decode_at_exact_margin(q)
+            if res is not None:
+                best_res = (res, q)
+        if best_res is not None:
+            value, q = best_res
+            return value, q
+        return self._decode_at_exact(pos)
+
+    def _scan_margins(self, lo: int, hi: int, center: int):
+        """Найти в [lo..hi] позицию с максимальным минимальным запасом бит.
+
+        Возвращает (best_margin, offset_from_lo) или None. Векторизованная
+        версия: для каждой позиции считает m0/m1 всех 10 бит через скользящую
+        свёртку, margin = min(|m1-m0|) при условии валидного стопа (MARK).
+
+        Среди позиций с запасом >= 85% от максимума выбирается ближайшая к
+        center (ожидаемой границе байта): у байтов с длинными сериями нулей
+        (0x00, 0xD0, ...) запас одинаков на всей серии, и без этой привязки
+        argmax выбирал бы самую раннюю позицию — граница «уползала» назад
+        на каждом байте.
+        """
+        codec = self.codec
+        sb = self.samples_bit
+        trim = codec.trim
+        ring = self.ring
+        frame = self.frame_samples
+        hi = min(hi, len(ring) - frame)
+        if hi < lo:
+            return None
+        hi = int(hi)
+        lo = int(lo)
+        # Массив позиций: каждая ячейка старт-бита — окно [p, p+sb)
+        # Отсчёт бит k: pos + k*sb + trim, длина core_len.
+        # Считаем m0/m1 для каждой позиции p ∈ [lo..hi] и каждого бита k.
+        n = hi - lo + 1
+        core = codec.core_len
+        trim = codec.trim
+        # Для каждого p и k нужна корреляция с ref_space_core/mark_core
+        # на участке [p + k*sb + trim, +core). Можно получить скользящей
+        # свёрткой по всему нужному отрезку и выборкой с шагом 1.
+        seg_lo = lo + trim
+        seg_hi = hi + 10 * sb
+        if seg_hi > len(ring):
+            seg_hi = len(ring)
+        x = ring[seg_lo:seg_hi]
+        if len(x) < core:
+            return None
+        # Вычитание среднего на каждом core-окне (как в mag_core): свёртка
+        # с опорой плюс поправка на среднее (сумма опоры/len).
+        csum = np.concatenate(([0.0], np.cumsum(x, dtype=np.float64)))
+        means = (csum[core:] - csum[:-core]) / core
+        c0 = np.convolve(x, codec._conv_space_core, mode="valid")
+        c1 = np.convolve(x, codec._conv_mark_core, mode="valid")
+        # c0[t] соответствует началу core-окна в seg_lo + t
+        # для позиции p (offset i = p-lo) и бита k: t = i + k*sb (в координатах x)
+        m0 = np.abs(c0 - means * codec._sum_core_space) / core
+        m1 = np.abs(c1 - means * codec._sum_core_mark) / core
+        # Индексы t для i=0..n-1
+        nvalid = min(n, len(m0) - 9 * sb)
+        if nvalid <= 0:
+            return None
+        base = np.arange(nvalid)
+        margins = []
+        ok = np.ones(nvalid, dtype=bool)
+        for k in range(1, 9):
+            t = base + k * sb
+            d = np.abs(m1[t] - m0[t])
+            ok &= (m0[t] + m1[t]) > MIN_TONE_MAG * 0.7
+            margins.append(d)
+        # стоп-бит k=9 должен быть MARK
+        t = base + 9 * sb
+        stop0 = m0[t]
+        stop1 = m1[t]
+        ok &= stop1 > stop0 * STOP_RATIO
+        margins.append(stop1 - stop0)
+        min_margin = np.min(np.vstack(margins), axis=0)
+        min_margin = np.where(ok, min_margin, -1.0)
+        if min_margin.size == 0:
+            return None
+        best = float(min_margin.max())
+        if best <= 0.0:
+            return None
+        # Среди позиций с запасом >= 85% от максимума — ближайшая к center.
+        good = np.flatnonzero(min_margin >= best * 0.85)
+        if good.size == 0:
+            good = np.array([int(np.argmax(min_margin))])
+        target = center - lo
+        idx = int(good[np.argmin(np.abs(good - target))])
+        return float(min_margin[idx]), idx
+
+    def _decode_at_exact_margin(self, pos: int):
+        """Как _decode_at_exact, но возвращает (value, min_margin)."""
+        codec = self.codec
+        sb = self.samples_bit
+        ring = self.ring
+        frame = self.frame_samples
+        if pos < 0 or pos + frame > len(ring):
+            return None, -1.0
+        s0, s1 = codec.mag_core(ring[pos + 9 * sb:pos + 10 * sb])
+        if s1 <= s0 * STOP_RATIO:
+            return None, -1.0
+        min_margin = s1 - s0
+        value = 0
+        for bit_idx in range(8):
+            p = pos + (bit_idx + 1) * sb
+            b0, b1 = codec.mag_core(ring[p:p + sb])
+            if (b0 + b1) < MIN_TONE_MAG * 0.7:
+                return None, -1.0
+            d = abs(b1 - b0)
+            if d < min_margin:
+                min_margin = d
+            if b1 > b0:
+                value |= 1 << bit_idx
+        return value, min_margin
+
+    def _find_first_byte(self, in_frame: bool):
+        """Найти и декодировать байт в начале буфера.
+
+        Внутри кадра старт-бит ждём около sb//4 (после среза). Вне кадра
+        векторно ищем позиции, где старт-бит SPACE, а через 9 бит — стоп-бит
+        MARK: это сразу отсекает шум и сплошные тона.
+        Возвращает (value, pos) или None; при неудаче вне кадра выставляет
+        self._advance — сколько сэмплов можно безопасно отбросить.
+        """
+        sb = self.samples_bit
+        codec = self.codec
+        ring = self.ring
+        n = len(ring)
+        frame = self.frame_samples
+        if n < frame:
+            return None
+
+        if in_frame:
+            # Окно должно быть шире плато (±trim) с запасом на дрейф частоты:
+            # иначе плато всегда обрезано с двух сторон и его середина — просто
+            # середина окна (дрейф не отслеживается).
+            return self._refine_start(sb // 4, codec.trim + sb // 8)
+
+        avail = n - frame
+        scan = min(avail, sb * 2)
+        if scan <= 0:
+            self._advance = max(1, sb // 20)
+            return None
+        # Для проверки стоп-бита нужно 10 бит от начала кандидата
+        chunk = ring[:min(n, scan + 10 * sb)]
+        m0, m1 = codec.slide_mag_full(chunk)
+        stop = 9 * sb
+        npos = min(len(m0), len(m1)) - stop
+        if npos <= 0:
+            self._advance = max(1, sb // 20)
+            return None
+        start_space = (m0[:npos] + m1[:npos]) > MIN_TONE_MAG
+        start_space &= m0[:npos] > m1[:npos] * START_RATIO
+        stop_mark = m1[stop:stop + npos] > m0[stop:stop + npos] * STOP_RATIO
+        cand = np.flatnonzero(start_space & stop_mark)
+        if len(cand) == 0:
+            self._advance = scan
+            return None
+        step = max(1, sb // 20)
+        last = -10 ** 9
+        best_res = None
+        best_margin = -1.0
+        for c in cand:
+            pos = int(c)
+            if pos - last < step:
+                continue
+            last = pos
+            res = self._refine_start(pos, max(4, sb // 16))
+            if res is not None:
+                value, q = res
+                _, margin = self._decode_at_exact_margin(q)
+                if margin > best_margin:
+                    best_margin = margin
+                    best_res = (value, q)
+                # Достаточно уверенный байт (в старт- и стоп-битах запас
+                # почти максимален) — не тратим время на остальных кандидатов.
+                if best_margin > 0.008:
+                    break
+        if best_res is not None:
+            self._advance = 0
+            return best_res
+        self._advance = scan
+        return None
+
+    def _process_ring(self):
+        sb = self.samples_bit
+        frame_samples = self.frame_samples
+
+        while len(self.ring) >= frame_samples + sb // 4:
+            in_frame = self.state != "WAIT_SYNC"
+            self._advance = 0
+            self._sync_skip = 0
+            res = self._find_first_byte(in_frame)
+            if res is None:
+                if in_frame:
+                    # Потеряли байт внутри кадра — кадр битый, ждём новый SYNC
+                    self._reset_frame()
+                    continue
+                # Вне кадра: пропускаем просмотренное окно целиком (а не по шагу),
+                # чтобы на шуме не перечитывать одни и те же сэмплы.
+                skip = self._advance if self._advance > 0 else max(1, sb // 20)
+                self.ring = self.ring[skip:]
+                continue
+            value, sb_pos = res
+            self._handle_byte(value)
+            # Следующий байт начинается через 10 бит от старт-бита; оставляем
+            # запас sb//4, чтобы при отрицательном дрейфе не отрезать его начало.
+            cut = sb_pos + 10 * sb - sb // 4
+            if cut < 1:
+                cut = 1
+            self.ring = self.ring[cut:]
 
     def _handle_byte(self, value: int):
         if self.state == "WAIT_SYNC":
@@ -217,18 +577,34 @@ class FrameDecoder:
                 self.frame_bytes = bytearray(self.preamble_bytes)
                 self.frame_bytes.append(value)
                 self.preamble_bytes.clear()
-                self.state = "WAIT_LEN"
-                self.expected_len = 0
-                self.rx_buf.clear()
+                self.state = "WAIT_SEQ"
                 self._emit_debug("[SYNC] 0xD5")
+            elif value in (SYNC_ACK, SYNC_NAK):
+                self.frame_bytes = bytearray(self.preamble_bytes)
+                self.frame_bytes.append(value)
+                self.preamble_bytes.clear()
+                self.ctrl_type = value
+                self.state = "CTRL_SEQ"
+                self._emit_debug(
+                    "[SYNC] " + ("0xD6 (ACK)" if value == SYNC_ACK else "0xD7 (NAK)")
+                )
             else:
                 self.preamble_bytes.clear()
                 self._emit_debug(f"[BYTE] 0x{value:02X}")
 
+        elif self.state == "WAIT_SEQ":
+            self.frame_bytes.append(value)
+            self.seq = value
+            self.state = "WAIT_LEN"
+
         elif self.state == "WAIT_LEN":
             self.frame_bytes.append(value)
-            if 0 < value <= MAX_PAYLOAD:
-                self.expected_len = value
+            self.len_flags = value
+            length = value & 0x7F
+            more = bool(value & 0x80)
+            if 0 < length <= MAX_PAYLOAD:
+                self.expected_len = length
+                self.more = more
                 self.rx_buf.clear()
                 self.state = "READ_PAYLOAD"
             else:
@@ -243,50 +619,38 @@ class FrameDecoder:
 
         elif self.state == "READ_CRC":
             self.frame_bytes.append(value)
-            calc = calc_crc8(bytes(self.rx_buf))
+            payload = bytes(self.rx_buf)
+            calc = calc_crc8(bytes([self.seq, self.len_flags]) + payload)
             raw_hex = self.frame_bytes.hex(" ").upper()
-            if calc == value:
-                message = bytes(self.rx_buf).decode("utf-8", errors="replace")
+            ok = calc == value
+            if ok:
                 self._emit_debug(f"[RX HEX] {raw_hex}")
-                self.on_message(message)
             else:
                 self._emit_debug(
                     f"[CRC ERR] ожидалось 0x{calc:02X}, получено 0x{value:02X} "
                     f"[RX HEX] {raw_hex}"
                 )
+            seq, more = self.seq, self.more
             self._reset_frame()
+            self.on_data(seq, more, payload, ok)
 
-    def _process_ring(self):
-        codec = self.codec
-        sb = codec.samples_bit
-        frame_samples = self.frame_samples
+        elif self.state == "CTRL_SEQ":
+            self.frame_bytes.append(value)
+            self.ctrl_seq = value
+            self.state = "CTRL_CRC"
 
-        while len(self.ring) >= frame_samples + sb // 4:
-            s0, s1 = codec.mag_full(self.ring[:sb])
-            diff = s0 - s1
-
-            if (s0 + s1) > MIN_TONE_MAG and s0 > s1 * START_RATIO:
-                if not self.searching_peak:
-                    self.searching_peak = True
-                    self.best_diff = diff
-                    self.declining_steps = 0
-                else:
-                    if diff > self.best_diff:
-                        self.best_diff = diff
-                        self.declining_steps = 0
-                    else:
-                        self.declining_steps += 1
-
-                if self.declining_steps >= 1:
-                    decoded = self._try_decode_byte()
-                    self.searching_peak = False
-                    if decoded:
-                        self.ring = self.ring[frame_samples - sb // 4:]
-                        continue
-            else:
-                self.searching_peak = False
-
-            self.ring = self.ring[self.step_search:]
+        elif self.state == "CTRL_CRC":
+            self.frame_bytes.append(value)
+            calc = calc_crc8(bytes([self.ctrl_seq]))
+            ok = calc == value
+            kind, seq = self.ctrl_type, self.ctrl_seq
+            self._emit_debug(
+                f"[CTRL] {'ACK' if kind == SYNC_ACK else 'NAK'} seq={seq} "
+                f"{'OK' if ok else 'CRC ERR'}"
+            )
+            self._reset_frame()
+            if self.on_control is not None:
+                self.on_control(kind, seq, ok)
 
 
 class AudioModem:
@@ -301,12 +665,34 @@ class AudioModem:
         self.out_stream = None
         self.current_rms = 0.0
         self.current_out_rms = 0.0
-        self.tx_queue = queue.Queue()
+        self.test_tone = False
+        self._tone_phase = 0.0
+        self.tx_control = queue.Queue()
+        self.tx_data = queue.Queue()
         self._tx_remainder = None
+        self._ack_event = threading.Event()
+        self._ack_kind = None
+        self._ack_seq = None
+        self._msg_queue = queue.Queue()
+        self._stop_event = threading.Event()
+        self._tx_thread = None
+        self._tx_active = threading.Event()
+        self._rx_expected_seq = 0
+        self._rx_msg_buf = bytearray()
         self._lock = threading.Lock()
 
     def set_debug(self, enabled: bool):
         self.debug_enabled = bool(enabled)
+
+    def set_test_tone(self, enabled: bool):
+        enabled = bool(enabled)
+        if enabled and not self.test_tone:
+            self._tone_phase = 0.0
+        self.test_tone = enabled
+
+    def _emit_debug(self, text: str):
+        if self.debug_enabled:
+            self.ui_queue.put(("debug", text))
 
     def _input_callback(self, indata, frames, time_info, status):
         if status and self.debug_enabled:
@@ -327,6 +713,19 @@ class AudioModem:
         if status and self.debug_enabled:
             self.ui_queue.put(("debug", f"[Audio out] {status}"))
         out = outdata[:, 0]
+        if self.test_tone and self.rate > 0:
+            n = frames
+            t = self._tone_phase + (
+                2.0 * np.pi * TONE_FREQ / self.rate
+            ) * np.arange(n, dtype=np.float64)
+            out[:] = (TONE_AMP * np.sin(t)).astype(np.float32)
+            self._tone_phase = float(
+                t[-1] + 2.0 * np.pi * TONE_FREQ / self.rate
+            ) % (2.0 * np.pi) if n else self._tone_phase
+            self.current_out_rms = float(
+                np.sqrt(np.mean(out ** 2))
+            ) if n else 0.0
+            return
         pos = 0
         while pos < frames:
             if self._tx_remainder is not None:
@@ -336,11 +735,17 @@ class AudioModem:
                 pos += n
                 self._tx_remainder = None if n == len(chunk) else chunk[n:]
                 continue
-            try:
-                self._tx_remainder = self.tx_queue.get_nowait()
-            except queue.Empty:
+            chunk = None
+            for q in (self.tx_control, self.tx_data):
+                try:
+                    chunk = q.get_nowait()
+                    break
+                except queue.Empty:
+                    continue
+            if chunk is None:
                 out[pos:] = 0.0
                 break
+            self._tx_remainder = chunk
         self.current_out_rms = (
             float(np.sqrt(np.mean(out ** 2))) if frames else 0.0
         )
@@ -349,8 +754,180 @@ class AudioModem:
         self.ui_queue.put(("rx", message))
 
     def _on_decoder_debug(self, text: str):
-        if self.debug_enabled:
-            self.ui_queue.put(("debug", text))
+        self._emit_debug(text)
+
+    def _queue_control(self, kind: int, seq: int):
+        codec = self.codec
+        if codec is None:
+            return
+        try:
+            self.tx_control.put_nowait(codec.build_control_frame(kind, seq))
+        except Exception:
+            pass
+
+    def _handle_data_frame(self, seq: int, more: bool, payload: bytes, crc_ok: bool):
+        if not crc_ok:
+            self._queue_control(SYNC_NAK, self._rx_expected_seq)
+            return
+        if seq == 0:
+            # Начало нового сообщения — сбрасываем незавершённый буфер
+            self._rx_msg_buf.clear()
+            self._rx_expected_seq = 0
+        if seq == self._rx_expected_seq:
+            if len(self._rx_msg_buf) + len(payload) > MAX_MESSAGE_BYTES:
+                self._rx_msg_buf.clear()
+                self._rx_expected_seq = 0
+                self._emit_debug("[ARQ] Сообщение слишком длинное")
+                self._queue_control(SYNC_NAK, 0)
+                return
+            self._rx_msg_buf.extend(payload)
+            self._rx_expected_seq = (seq + 1) & 0xFF
+            if not more:
+                message = bytes(self._rx_msg_buf).decode("utf-8", errors="replace")
+                self._rx_msg_buf.clear()
+                self._rx_expected_seq = 0
+                self._on_decoded_message(message)
+            self._queue_control(SYNC_ACK, seq)
+        elif (
+            self._rx_expected_seq != 0
+            and seq == ((self._rx_expected_seq - 1) & 0xFF)
+        ):
+            self._queue_control(SYNC_ACK, seq)
+        else:
+            self._emit_debug(
+                f"[ARQ] Неожиданный seq={seq}, ожидался {self._rx_expected_seq}"
+            )
+            self._queue_control(SYNC_NAK, self._rx_expected_seq)
+
+    def _handle_control_frame(self, kind: int, seq: int, crc_ok: bool):
+        if not crc_ok:
+            return
+        self._ack_kind = kind
+        self._ack_seq = seq
+        self._ack_event.set()
+
+    def _interruptible_sleep(self, seconds: float):
+        end = time.monotonic() + seconds
+        while not self._stop_event.is_set():
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(0.02, left))
+
+    def _wait_channel_idle(self):
+        quiet_start = None
+        while not self._stop_event.is_set():
+            if self.current_rms < SILENCE_RMS:
+                if quiet_start is None:
+                    quiet_start = time.monotonic()
+                elif time.monotonic() - quiet_start >= CHANNEL_IDLE_S:
+                    return
+            else:
+                quiet_start = None
+            time.sleep(0.02)
+
+    def _wait_playback_done(self, timeout: float) -> bool:
+        end = time.monotonic() + timeout
+        while not self._stop_event.is_set():
+            if self.tx_data.empty() and self._tx_remainder is None:
+                return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.01)
+        return False
+
+    def _wait_ack(self, timeout: float) -> bool:
+        end = time.monotonic() + timeout
+        while not self._stop_event.is_set():
+            if self._ack_event.is_set():
+                return True
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            self._ack_event.wait(min(0.02, left))
+        return False
+
+    def _send_fragment_with_retries(self, chunk: bytes, seq: int, more: bool) -> bool:
+        codec = self.codec
+        for attempt in range(1, TX_MAX_ATTEMPTS + 1):
+            if self._stop_event.is_set() or codec is None:
+                return False
+            self._wait_channel_idle()
+            if self._stop_event.is_set():
+                return False
+
+            self._ack_kind = None
+            self._ack_seq = None
+            self._ack_event.clear()
+            signal = codec.build_signal(
+                chunk, seq=seq, more=more, append_silence=True
+            )
+            self.tx_data.put(signal)
+            self._wait_playback_done(10.0)
+            got = self._wait_ack(ACK_TIMEOUT_S)
+
+            if got:
+                kind, got_seq = self._ack_kind, self._ack_seq
+                if kind == SYNC_ACK and got_seq == seq:
+                    return True
+                if kind == SYNC_NAK and got_seq == seq:
+                    self._emit_debug(
+                        f"[ARQ] NAK seq={seq}, попытка {attempt}/{TX_MAX_ATTEMPTS}"
+                    )
+                else:
+                    self._emit_debug(
+                        f"[ARQ] Неожиданный ответ kind={kind} seq={got_seq} "
+                        f"(ожидался seq={seq})"
+                    )
+            else:
+                self._emit_debug(
+                    f"[ARQ] Таймаут ACK seq={seq}, попытка {attempt}/{TX_MAX_ATTEMPTS}"
+                )
+
+            if attempt < TX_MAX_ATTEMPTS:
+                self._interruptible_sleep(random.uniform(0.2, 0.6))
+        return False
+
+    def _tx_worker(self):
+        while not self._stop_event.is_set():
+            try:
+                text = self._msg_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if self._stop_event.is_set():
+                break
+            self._tx_active.set()
+            try:
+                codec = self.codec
+                if codec is None:
+                    continue
+                chunks = codec.split_chunks(text)
+                if not chunks:
+                    continue
+                total = len(chunks)
+                ok_all = True
+                for i, chunk in enumerate(chunks):
+                    if self._stop_event.is_set():
+                        return
+                    seq = i & 0xFF
+                    more = i < total - 1
+                    if not self._send_fragment_with_retries(chunk, seq, more):
+                        ok_all = False
+                        if not self._stop_event.is_set():
+                            self.ui_queue.put((
+                                "error",
+                                f"Не удалось передать фрагмент {i + 1}/{total} "
+                                f"(seq={seq}) после {TX_MAX_ATTEMPTS} попыток",
+                            ))
+                        break
+                if ok_all and not self._stop_event.is_set():
+                    self.ui_queue.put((
+                        "system",
+                        f"[TX] Отправлено {sum(len(c) for c in chunks)} байт, "
+                        f"{total} пакет(ов)",
+                    ))
+            finally:
+                self._tx_active.clear()
 
     def _close_streams(self):
         for stream in (self.in_stream, self.out_stream):
@@ -392,18 +969,34 @@ class AudioModem:
                         callback=self._output_callback,
                         blocksize=480,
                     )
+                    self.tx_control = queue.Queue()
+                    self.tx_data = queue.Queue()
+                    self._tx_remainder = None
+                    self._ack_event = threading.Event()
+                    self._ack_kind = None
+                    self._ack_seq = None
+                    self._msg_queue = queue.Queue()
+                    self._stop_event = threading.Event()
+                    self._tx_active.clear()
+                    self._rx_expected_seq = 0
+                    self._rx_msg_buf.clear()
                     self.codec = codec
                     self.decoder = FrameDecoder(
-                        codec, self._on_decoded_message, self._on_decoder_debug
+                        codec,
+                        self._handle_data_frame,
+                        self._handle_control_frame,
+                        self._on_decoder_debug,
                     )
-                    self.tx_queue = queue.Queue()
-                    self._tx_remainder = None
                     self.in_stream = in_stream
                     self.out_stream = out_stream
                     self.rate = rate
                     in_stream.start()
                     out_stream.start()
                     self.connected = True
+                    self._tx_thread = threading.Thread(
+                        target=self._tx_worker, daemon=True
+                    )
+                    self._tx_thread.start()
                     return
                 except Exception as exc:
                     last_error = exc
@@ -426,25 +1019,39 @@ class AudioModem:
     def disconnect(self):
         with self._lock:
             self.connected = False
+            self.test_tone = False
+            self._stop_event.set()
+            thread = self._tx_thread
+            self._tx_thread = None
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=1.5)
             self._close_streams()
             self.codec = None
             self.decoder = None
             self.current_rms = 0.0
             self.current_out_rms = 0.0
-            self.tx_queue = queue.Queue()
+            self.tx_control = queue.Queue()
+            self.tx_data = queue.Queue()
             self._tx_remainder = None
+            self._msg_queue = queue.Queue()
+            self._ack_event.clear()
+            self._rx_expected_seq = 0
+            self._rx_msg_buf.clear()
 
     def is_transmitting(self) -> bool:
-        return self._tx_remainder is not None or not self.tx_queue.empty()
+        return (
+            self._tx_active.is_set()
+            or not self._msg_queue.empty()
+            or not self.tx_data.empty()
+            or self._tx_remainder is not None
+        )
 
     def send_text(self, text: str) -> tuple[bool, str]:
         if not self.connected or self.codec is None:
             return False, "Нет подключения"
-        payload = self.codec.encode_payload(text)
-        if not payload:
+        if not text.strip():
             return False, "Пустое сообщение"
-        signal = self.codec.build_signal(payload)
-        self.tx_queue.put(signal)
+        self._msg_queue.put(text)
         return True, ""
 
 
@@ -574,6 +1181,16 @@ class ModemApp:
             "debug", foreground="#6a1b9a", font=("Consolas", 9)
         )
 
+        self.log_menu = tk.Menu(self.root, tearoff=0)
+        self.log_menu.add_command(label="Копировать", command=self._copy_selection)
+        self.log_menu.add_command(label="Копировать всё", command=self._copy_all)
+        self.log_menu.add_separator()
+        self.log_menu.add_command(label="Очистить", command=self._clear_log)
+        self.log_text.bind("<Button-3>", self._show_log_menu)
+        self.log_text.bind("<Button-2>", self._show_log_menu)
+        self.log_text.bind("<Control-c>", lambda event: self._copy_selection() or "break")
+        self.log_text.bind("<Control-a>", self._select_all_log)
+
         bottom = ttk.Frame(main)
         bottom.pack(fill="x", pady=(8, 0))
         bottom.columnconfigure(0, weight=1)
@@ -597,12 +1214,51 @@ class ModemApp:
         )
         self.debug_check.grid(row=0, column=2, padx=(12, 0))
 
+        self.tone_btn = ttk.Button(
+            bottom,
+            text="Тон 1200 Гц",
+            command=self.toggle_test_tone,
+            state="disabled",
+        )
+        self.tone_btn.grid(row=0, column=3, padx=(12, 0))
+
+        self.clear_btn = ttk.Button(
+            bottom, text="Очистить диалог", command=self.clear_dialog
+        )
+        self.clear_btn.grid(row=0, column=4, padx=(8, 0))
+
         self._log_system("Готово. Выберите устройства и нажмите «Подключить».")
-    
+
     def _on_debug_toggle(self):
         enabled = self.debug_var.get()
         self.modem.set_debug(enabled)
         self._log_system(f"Режим Debug (HEX): {'включён' if enabled else 'выключен'}")
+
+    def toggle_test_tone(self):
+        if not self.modem.connected:
+            return
+        enabled = not self.modem.test_tone
+        if enabled and self.modem.is_transmitting():
+            self._log_system("Идёт передача — тон недоступен")
+            return
+        self.modem.set_test_tone(enabled)
+        self.tone_btn.config(
+            text="Тон ВКЛ (стоп)" if enabled else "Тон 1200 Гц"
+        )
+        self._log_system(
+            f"Тестовый тон 1200 Гц: {'включён' if enabled else 'выключен'}"
+        )
+
+    def _stop_test_tone(self):
+        if self.modem.test_tone:
+            self.modem.set_test_tone(False)
+            self.tone_btn.config(text="Тон 1200 Гц")
+
+    def clear_dialog(self):
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+        self._log_system("Диалог очищен")
 
     def _log(self, text: str, tag: str = "system"):
         self.log_text.configure(state="normal")
@@ -616,6 +1272,40 @@ class ModemApp:
     def _log_system(self, text: str):
         stamp = datetime.now().strftime("%H:%M:%S")
         self._log(f"[{stamp}] {text}", "system")
+
+    def _select_all_log(self, event=None):
+        self.log_text.tag_add("sel", "1.0", "end-1c")
+        return "break"
+
+    def _copy_selection(self, event=None):
+        try:
+            selected = self.log_text.get("sel.first", "sel.last")
+        except tk.TclError:
+            return "break"
+        if selected:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(selected)
+        return "break"
+
+    def _copy_all(self):
+        content = self.log_text.get("1.0", "end-1c")
+        if content:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(content)
+        return "break"
+
+    def _clear_log(self):
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+        return "break"
+
+    def _show_log_menu(self, event):
+        try:
+            self.log_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.log_menu.grab_release()
+        return "break"
 
     def _log_error(self, text: str):
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -747,6 +1437,9 @@ class ModemApp:
         self.refresh_btn.config(state="disabled" if connected else "normal")
         self.msg_entry.config(state="normal" if connected else "disabled")
         self.send_btn.config(state="normal" if connected else "disabled")
+        self.tone_btn.config(state="normal" if connected else "disabled")
+        if not connected:
+            self._stop_test_tone()
         if connected:
             self.status_var.set(f"Подключено ({self.modem.rate} Гц)")
             self.msg_entry.focus_set()
@@ -766,14 +1459,23 @@ class ModemApp:
         if self.modem.is_transmitting():
             self._log_system("Идёт передача, подождите...")
             return "break"
+        self._stop_test_tone()
 
         raw_len = len(text.encode("utf-8"))
         ok, error = self.modem.send_text(text)
         if ok:
             self.msg_var.set("")
             self._log(f"Вы: {text}", "user")
-            if raw_len > MAX_PAYLOAD:
-                self._log_system("Сообщение обрезано до 120 байт UTF-8")
+            chunks = (raw_len + MAX_PAYLOAD - 1) // MAX_PAYLOAD
+            if chunks > 1:
+                est_sec = raw_len * 10 / BAUD_RATE * 1.6
+                self._log_system(
+                    f"Отправка: {raw_len} байт, {chunks} пакетов, ~{est_sec:.0f} с"
+                )
+            if raw_len > MAX_MESSAGE_BYTES:
+                self._log_system(
+                    f"Сообщение обрезано до {MAX_MESSAGE_BYTES} байт UTF-8"
+                )
         else:
             self._log_error(error)
         return "break"
@@ -842,11 +1544,12 @@ class ModemApp:
                     self._log(str(payload), "debug")
             elif kind == "error":
                 self._log_error(str(payload))
+            elif kind == "system":
+                self._log_system(str(payload))
 
         if self.modem.connected:
-            self.send_btn.config(
-                state="disabled" if self.modem.is_transmitting() else "normal"
-            )
+            busy = self.modem.is_transmitting() or self.modem.test_tone
+            self.send_btn.config(state="disabled" if busy else "normal")
         else:
             self.send_btn.config(state="disabled")
 
@@ -860,30 +1563,127 @@ class ModemApp:
 
 
 def _self_test() -> int:
+    def fail(message: str, code: int) -> int:
+        if sys.stderr is not None:
+            print(message, file=sys.stderr)
+        return code
+
     try:
         devices = sd.query_devices()
         payload = "Тест AFSK 123".encode("utf-8")
+        long_text = ("Длинное сообщение для проверки фрагментации. " * 12).strip()
         for rate in SAMPLE_RATES:
             codec = ModemCodec(rate)
-            signal = codec.build_signal(payload)
-            received = []
-            decoder = FrameDecoder(codec, received.append)
+
+            # 1. Одиночный кадр данных с seq=0
+            got_data = []
+            decoder = FrameDecoder(
+                codec,
+                lambda seq, more, data, ok: got_data.append((seq, more, data, ok)),
+            )
+            signal = codec.build_signal(payload, seq=0, more=False)
             for start in range(0, len(signal), 480):
                 decoder.feed(signal[start:start + 480])
-            if received != [payload.decode("utf-8")]:
-                if sys.stderr is not None:
-                    print(
-                        f"SELF-TEST DECODE FAILED at {rate} Hz: {received}",
-                        file=sys.stderr,
+            if got_data != [(0, False, payload, True)]:
+                return fail(
+                    f"SELF-TEST DECODE FAILED at {rate} Hz: {got_data[:1]}", 2
+                )
+
+            # 2. Фрагментация + ARQ-цикл, в т.ч. с потерей первого ACK
+            def make_receiver():
+                state = {"expected": 0, "buf": bytearray(), "msgs": [], "ctrl": None}
+
+                def on_data(seq, more, data, crc_ok):
+                    if not crc_ok:
+                        state["ctrl"] = codec.build_control_frame(
+                            SYNC_NAK, state["expected"], append_silence=False
+                        )
+                        return
+                    if seq == state["expected"]:
+                        if seq == 0:
+                            state["buf"].clear()
+                        state["buf"].extend(data)
+                        state["expected"] = (seq + 1) & 0xFF
+                        if not more:
+                            state["msgs"].append(
+                                bytes(state["buf"]).decode("utf-8")
+                            )
+                            state["buf"].clear()
+                            state["expected"] = 0
+                        state["ctrl"] = codec.build_control_frame(
+                            SYNC_ACK, seq, append_silence=False
+                        )
+                    elif (
+                        state["expected"] != 0
+                        and seq == ((state["expected"] - 1) & 0xFF)
+                    ):
+                        state["ctrl"] = codec.build_control_frame(
+                            SYNC_ACK, seq, append_silence=False
+                        )
+                    else:
+                        state["ctrl"] = codec.build_control_frame(
+                            SYNC_NAK, state["expected"], append_silence=False
+                        )
+
+                return state, on_data
+
+            for drop_first_ack in (False, True):
+                rx_state, rx_on_data = make_receiver()
+                rx_decoder = FrameDecoder(codec, rx_on_data)
+                tx_controls = []
+                tx_decoder = FrameDecoder(
+                    codec,
+                    lambda *args: None,
+                    lambda kind, seq, ok: tx_controls.append((kind, seq, ok)),
+                )
+                chunks = codec.split_chunks(long_text)
+                dropped = False
+                for i, chunk in enumerate(chunks):
+                    seq = i & 0xFF
+                    more = i < len(chunks) - 1
+                    acked = False
+                    for _attempt in range(TX_MAX_ATTEMPTS):
+                        rx_state["ctrl"] = None
+                        tx_controls.clear()
+                        sig = codec.build_signal(
+                            chunk, seq=seq, more=more, append_silence=False
+                        )
+                        for start in range(0, len(sig), 480):
+                            rx_decoder.feed(sig[start:start + 480])
+                        ctrl = rx_state["ctrl"]
+                        if ctrl is None:
+                            return fail(
+                                f"SELF-TEST NO ACK at {rate} Hz, seq={seq}", 4
+                            )
+                        if drop_first_ack and not dropped:
+                            dropped = True
+                            continue
+                        for start in range(0, len(ctrl), 480):
+                            tx_decoder.feed(ctrl[start:start + 480])
+                        if not tx_controls or not tx_controls[-1][2]:
+                            return fail(
+                                f"SELF-TEST BAD CTRL at {rate} Hz: {tx_controls}",
+                                5,
+                            )
+                        kind, got_seq, _ok = tx_controls[-1]
+                        if kind == SYNC_ACK and got_seq == seq:
+                            acked = True
+                            break
+                    if not acked:
+                        return fail(
+                            f"SELF-TEST ARQ FAILED at {rate} Hz, seq={seq}", 6
+                        )
+                if rx_state["msgs"] != [long_text]:
+                    return fail(
+                        f"SELF-TEST FRAGMENT FAILED at {rate} Hz: "
+                        f"got {len(rx_state['msgs'])} msg(s)",
+                        3,
                     )
-                return 2
         if sys.stdout is not None:
             print(f"SELF-TEST OK, devices={len(devices)}")
         return 0
     except Exception as exc:
-        if sys.stderr is not None:
-            print(f"SELF-TEST FAILED: {exc}", file=sys.stderr)
-        return 1
+        return fail(f"SELF-TEST FAILED: {exc}", 1)
 
 
 def main():
