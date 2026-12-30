@@ -909,12 +909,18 @@ void loop() {
     } else {
       if (SerialBT.hasClient()) {
         setLedColor(0, 30, 0);
-      } else {
-        static bool blink = false;
-        blink = !blink;
-        setLedColor(0, 0, blink ? 40 : 0);
       }
     }
+  }
+
+  // Плавное «дыхание» синим, пока нет подключения по Bluetooth
+  static uint32_t lastPulseUpdate = 0;
+  if (!setupMode && !SerialBT.hasClient() && millis() - lastPulseUpdate >= 20) {
+    lastPulseUpdate = millis();
+    float ph = (float)(millis() % 2000) / 2000.0f * 2.0f * (float)PI;
+    float v = (1.0f - cosf(ph)) * 0.5f;   // 0..1, период 2 с
+    uint8_t b = (uint8_t)(v * 60.0f);
+    setLedColor(0, 0, b);
   }
 
   // Отдаём процессор: без блокировки loop() (приоритет 1) вытесняет
