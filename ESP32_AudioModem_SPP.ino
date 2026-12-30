@@ -10,20 +10,28 @@
 #define RGB_LED_PIN    16   // Пин встроенного адресного RGB-светодиода
 
 // ================= НАСТРОЙКИ МОДЕМА =================
-#define BAUD_RATE      300   // Скорость передачи (бод)
+// Скорость выбирается в рантайме командой CMD:BAUD=300|600 (сохраняется в Preferences)
+#define BAUD_300       300
+#define BAUD_600       600
+#define DEFAULT_BAUD   300
 
-// Передатчик (TX -> ПК): 12 000 Гц -> 40 сэмплов на бит
+// Передатчик (TX -> ПК): 12 000 Гц -> 40 сэмплов на бит (300 бод), 20 (600 бод)
 #define TX_SAMPLE_RATE 12000
-#define TX_SAMPLES_BIT (TX_SAMPLE_RATE / BAUD_RATE) // 40
 
 // Приемник (RX <- ПК): аппаратный DMA на 20 000 Гц
 #define RX_SAMPLE_RATE 20000
-#define RX_TRIM        8     // 8 сэмплов с краев
-#define RX_CORE        50    // 50 сэмплов = 2.5 мс -> 3 периода 1200 Гц (5..7 переходов) и 6 периодов 2400 Гц (11..13 переходов)
+
+#define RX_TONE_SPACE  1200.0f  // Логический "0"
+#define RX_TONE_MARK   2400.0f  // Логическая "1"
 
 const float freqSpace = 1200.0; // Логический "0"
 const float freqMark  = 2400.0; // Логическая "1"
 uint8_t dacVolume = 45;
+
+volatile uint16_t modemBaud = DEFAULT_BAUD;      // активная скорость
+volatile int txSamplesBit = TX_SAMPLE_RATE / DEFAULT_BAUD;
+volatile bool baudChangePending = false;
+volatile uint16_t pendingBaud = DEFAULT_BAUD;
 
 #define SYNC_BYTE      0xD5
 #define SYNC_ACK       0xD6
@@ -134,12 +142,20 @@ uint32_t txSampleTick = 0;
 void sendAudioBit(bool bitVal, uint32_t &nextSampleUs) {
   float freq = bitVal ? freqMark : freqSpace;
   float phaseStep = (2.0 * PI * freq) / TX_SAMPLE_RATE;
+  int samplesBit = txSamplesBit;
 
-  for (int i = 0; i < TX_SAMPLES_BIT; i++) {
+  for (int i = 0; i < samplesBit; i++) {
     while ((int32_t)(micros() - nextSampleUs) < 0) {}
 
+    // Если задачу всё же вытеснили (такт планировщика и т.п.), не «догоняем»
+    // пачкой сэмплов (это даёт щелчок и паузу в ЦАП), а синхронизируемся заново.
+    if ((int32_t)(micros() - nextSampleUs) > 500) {
+      nextSampleUs = micros();
+    }
+
+    // Средняя частота ровно 12 000 Гц: два сэмпла по 83 мкс и один по 84 мкс
     txSampleTick++;
-    nextSampleUs += (txSampleTick % 3 == 0) ? 84 : 83;
+    nextSampleUs += (txSampleTick % 3) == 0 ? 84 : 83;
 
     uint8_t sample = 128 + (int8_t)(sin(txPhase) * dacVolume);
     dacWrite(DAC_TX_PIN, sample);
@@ -201,47 +217,64 @@ void sendControlFrame(uint8_t type, uint8_t seq) {
   dacWrite(DAC_TX_PIN, 128);
 }
 
-// ================= ZERO-CROSSING ДЕМОДУЛЯТОР (С АВТОЦЕНТРИРОВАНИЕМ ОКНА) =================
-inline int countZeroCrossings(const int16_t* samples, int n) {
-  int32_t sum = 0;
-  int16_t minV = 32767, maxV = -32768;
-  for (int i = 0; i < n; i++) {
-    int16_t s = samples[i];
-    sum += s;
-    if (s < minV) minV = s;
-    if (s > maxV) maxV = s;
-  }
+// ================= КОРРЕЛЯЦИОННЫЙ ДЕМОДУЛЯТОР RX (ДПФ 1200/2400 Гц) =================
+// Работает при 300 и 600 бод: окно = 70% бита по центру,
+// бит определяется по отношению энергий на 2400 Гц и 1200 Гц.
+struct RxParams {
+  uint16_t baud;
+  float bitLen;      // сэмплов на бит (float)
+  int core;          // длина окна ДПФ
+  int trim;          // отступ от края бита до окна
+  int frame;         // 10 бит, округлённо
+  int stopOff;       // 9 бит, округлённо
+  int tol;           // допуск поиска при захваченной синхронизации
+  float* cs;         // cos(1200 Гц) на окне core
+  float* ss;         // sin(1200 Гц)
+  float* cm;         // cos(2400 Гц)
+  float* sm;         // sin(2400 Гц)
 
-  // Если размах сигнала в окне меньше 550 (при полезном сигнале ~1200) — это тишина!
-  if ((maxV - minV) < 550) return -1;
-
-  int16_t localCenter = (int16_t)(sum / n);
-  int crossings = 0;
-  int8_t lastSign = 0;
-  const int16_t HYST = 25;
-
-  for (int i = 0; i < n; i++) {
-    int16_t v = samples[i] - localCenter;
-    if (v > HYST) {
-      if (lastSign == -1) crossings++;
-      lastSign = 1;
-    } else if (v < -HYST) {
-      if (lastSign == 1) crossings++;
-      lastSign = -1;
+  void configure(uint16_t b, float* buf) {
+    baud = b;
+    bitLen = (float)RX_SAMPLE_RATE / (float)baud;
+    core = (int)(bitLen * 0.70f + 0.5f);
+    trim = (int)((bitLen - (float)core) * 0.5f + 0.5f);
+    frame = (int)(10.0f * bitLen + 0.5f);
+    stopOff = (int)(9.0f * bitLen + 0.5f);
+    tol = (int)(bitLen * 0.12f);
+    if (tol < 3) tol = 3;
+    cs = buf;
+    ss = buf + core;
+    cm = buf + 2 * core;
+    sm = buf + 3 * core;
+    for (int i = 0; i < core; i++) {
+      float t = (float)i / (float)RX_SAMPLE_RATE;
+      cs[i] = cosf(2.0f * PI * RX_TONE_SPACE * t);
+      ss[i] = sinf(2.0f * PI * RX_TONE_SPACE * t);
+      cm[i] = cosf(2.0f * PI * RX_TONE_MARK * t);
+      sm[i] = sinf(2.0f * PI * RX_TONE_MARK * t);
     }
   }
-  return crossings;
-}
+};
 
 void audioDspTask(void* pvParameters) {
-  const int FRAME_SAMPLES = 667; // 10 бит при 20 000 Гц
-  const int SEARCH_STEP = 3;
   const int BUF_SIZE = 2048;
   const int BUF_MASK = BUF_SIZE - 1;
 
-  int16_t ringBuf[BUF_SIZE];
+  // Большие буферы — статические, чтобы не переполнить стек задачи
+  static int16_t ringBuf[BUF_SIZE];
   uint32_t writeIdx = 0;
   uint32_t readIdx = 0;
+
+  // Параметры демодулятора (меняются командой CMD:BAUD=...)
+  static float coeffBuf[4 * 64];
+  RxParams rx;
+  rx.configure(modemBaud, coeffBuf);
+
+  // Состояние захвата: ожидаемая позиция начала следующего байта (в индексах кольца)
+  // Хранится как float: при 600 бод 10 бит = 333.333 сэмпла, целочисленное
+  // округление давало бы дрейф 0.33 сэмпла за байт и уход за допуск ±tol.
+  float nextBytePos = 0.0f;
+  bool synced = false;
 
   enum RxState { WAIT_SYNC, WAIT_SEQ, WAIT_LEN, READ_PAYLOAD, READ_CRC, CTRL_SEQ, CTRL_CRC };
   RxState rxState = WAIT_SYNC;
@@ -274,13 +307,58 @@ void audioDspTask(void* pvParameters) {
 
   uint8_t dmaRaw[512];
   uint32_t bytesRead = 0;
-  int16_t slice[RX_CORE];
 
-  auto getCrossingsAt = [&](uint32_t startPos) -> int {
-    for (int i = 0; i < RX_CORE; i++) {
-      slice[i] = ringBuf[(startPos + i) & BUF_MASK];
+  // Отношение энергий 2400/1200 Гц на окне [start, start+core):
+  // +1 — чистый MARK (логическая 1), -1 — чистый SPACE (0), 0 — нет сигнала.
+  auto bitRatio = [&](uint32_t start, float &ratio) -> bool {
+    int32_t sum = 0;
+    int16_t mn = 32767, mx = -32768;
+    for (int i = 0; i < rx.core; i++) {
+      int16_t s = ringBuf[(start + i) & BUF_MASK];
+      sum += s;
+      if (s < mn) mn = s;
+      if (s > mx) mx = s;
     }
-    return countZeroCrossings(slice, RX_CORE);
+    if ((mx - mn) < 550) return false;
+    float mean = (float)sum / (float)rx.core;
+    float esRe = 0, esIm = 0, emRe = 0, emIm = 0;
+    for (int i = 0; i < rx.core; i++) {
+      float x = (float)ringBuf[(start + i) & BUF_MASK] - mean;
+      esRe += x * rx.cs[i];
+      esIm += x * rx.ss[i];
+      emRe += x * rx.cm[i];
+      emIm += x * rx.sm[i];
+    }
+    float es = esRe * esRe + esIm * esIm;
+    float em = emRe * emRe + emIm * emIm;
+    float tot = es + em;
+    if (tot < 1.0f) return false;
+    ratio = (em - es) / tot;
+    return true;
+  };
+
+  // Попытка декодировать байт с началом старт-бита в pos.
+  // Возвращает true и заполняет value/margin, если все 10 бит уверенно читаются.
+  auto checkByte = [&](uint32_t pos, uint8_t &value, float &margin) -> bool {
+    float r;
+    if (!bitRatio(pos + rx.trim, r) || r > -0.35f) return false;
+    float m = -r - 0.35f;
+    float rStop;
+    if (!bitRatio(pos + rx.stopOff + rx.trim - 1, rStop) || rStop < 0.35f) return false;
+    float stopMargin = rStop - 0.35f;
+    if (stopMargin < m) m = stopMargin;
+    uint8_t v = 0;
+    for (int b = 0; b < 8; b++) {
+      uint32_t off = (uint32_t)(((b + 1) * rx.bitLen) + 0.5f) + rx.trim;
+      if (!bitRatio(pos + off, r)) return false;
+      float bm = fabsf(r) - 0.35f;
+      if (bm < 0) return false;
+      if (bm < m) m = bm;
+      if (r > 0) v |= (1 << b);
+    }
+    value = v;
+    margin = m;
+    return true;
   };
 
   auto flushRxPath = [&]() {
@@ -289,12 +367,33 @@ void audioDspTask(void* pvParameters) {
     byteDump = "";
     burstPeak = 0;
     rxState = WAIT_SYNC;
+    synced = false;
   };
 
   while (true) {
+    // Смена скорости: применяем только между пакетами
+    if (baudChangePending) {
+      if (!txHasCur && !txWaitingAck && pendingCtrlType == 0) {
+        modemBaud = pendingBaud;
+        txSamplesBit = TX_SAMPLE_RATE / (int)modemBaud;
+        rx.configure(modemBaud, coeffBuf);
+        baudChangePending = false;
+        flushRxPath();
+        sendStatusToPhone("BAUD=" + String(modemBaud));
+      }
+    }
+
     if (testToneActive) {
       sendAudioBit(0, toneNextSampleUs);
       while (adc_continuous_read(adcHandle, dmaRaw, sizeof(dmaRaw), &bytesRead, 0) == ESP_OK) {}
+      // DSP выше по приоритету и в режиме тона не блокируется — раз в ~100 мс
+      // отдаём процессор, чтобы loopTask обрабатывал команды (CMD:TONE=0 и др.)
+      static uint32_t toneBits = 0;
+      if (++toneBits >= 64) {
+        toneBits = 0;
+        vTaskDelay(1);
+        toneNextSampleUs = micros();
+      }
       continue;
     } else {
       toneNextSampleUs = micros();
@@ -318,7 +417,7 @@ void audioDspTask(void* pvParameters) {
     }
 
     // 2. ARQ-передатчик: взять новый фрагмент из очереди
-    if (!txHasCur && !txWaitingAck && !setupMode && !testToneActive) {
+    if (!txHasCur && !txWaitingAck && !setupMode && !testToneActive && !baudChangePending) {
       TxPacket pkt;
       if (xQueueReceive(btToAudioQueue, &pkt, 0) == pdTRUE && pkt.data != NULL) {
         txCur = pkt;
@@ -369,6 +468,7 @@ void audioDspTask(void* pvParameters) {
       }
       burstPeak = 0;
       rxState = WAIT_SYNC;
+      synced = false;
     }
 
     // 4. Чтение DMA-сэмплов (20 000 Гц)
@@ -398,170 +498,219 @@ void audioDspTask(void* pvParameters) {
 
     // Защита от переполнения кольцевого буфера
     if ((writeIdx - readIdx) > (BUF_SIZE - 128)) {
-      readIdx = writeIdx - FRAME_SAMPLES;
+      readIdx = writeIdx - rx.frame;
     }
 
-    // 5. Поиск старт-бита и декодирование по пересечениям нуля
-    while (!setupMode && pendingCtrlType == 0 &&
-           (writeIdx - readIdx) >= (uint32_t)(FRAME_SAMPLES + 20)) {
-      int zcStart = getCrossingsAt(readIdx + RX_TRIM);
+    // Перенумерация индексов: nextBytePos хранится как float, и при больших
+    // значениях теряется точность (float точен до ~16 млн, но лучше не полагаться).
+    // Сдвиг на кратное BUF_SIZE сохраняет позиции в кольце; сбрасываем индексы.
+    if (readIdx >= (uint32_t)(BUF_SIZE * 256)) {
+      uint32_t shift = (readIdx / BUF_SIZE) * BUF_SIZE;
+      writeIdx -= shift;
+      readIdx -= shift;
+      nextBytePos -= (float)shift;
+    }
 
-      if (zcStart >= 4 && zcStart <= 8) {
-        uint32_t alignedPos = readIdx + 5;
-        int zcCheck = getCrossingsAt(alignedPos + RX_TRIM);
+    // 5. Декодирование байтов: захваченный режим (по ожидаемой позиции) или свободный поиск
+    while (!setupMode && pendingCtrlType == 0) {
+      uint32_t need = (uint32_t)rx.stopOff + rx.trim + rx.core + 1;
+      if ((writeIdx - readIdx) < need) break;
 
-        if (zcCheck >= 4 && zcCheck <= 8) {
-          uint8_t byteVal = 0;
-          bool valid = true;
-          int zcLog[10];
-          zcLog[0] = zcCheck;
+      bool have = false;
+      uint8_t byteVal = 0;
+      float bestMargin = 0;
+      uint32_t bytePos = 0;
 
-          for (int b = 0; b < 8; b++) {
-            uint32_t bitOffset = ((b + 1) * 200 + 1) / 3;
-            int zc = getCrossingsAt(alignedPos + bitOffset + RX_TRIM);
-            zcLog[b + 1] = zc;
-            if (zc < 3 || zc > 22) {
-              valid = false;
-            }
-            if (zc >= 9) {
-              byteVal |= (1 << b);
-            }
-          }
+      if (synced) {
+        // Кольцевой буфер обогнал ожидаемую позицию (не успели разобрать) —
+        // захват потерян, ищем заново.
+        if ((float)readIdx - nextBytePos > (float)rx.tol) {
+          synced = false;
+          continue;
+        }
+        int32_t expPos = (int32_t)(nextBytePos + 0.5f);
+        int32_t lo = expPos - rx.tol;
+        if ((int32_t)readIdx > lo) lo = (int32_t)readIdx;
+        int32_t hi = expPos + rx.tol;
+        if ((int32_t)(writeIdx - need) < hi) hi = (int32_t)(writeIdx - need);
+        if (hi < lo) break;
 
-          int zcStop = getCrossingsAt(alignedPos + 600 + RX_TRIM);
-          zcLog[9] = zcStop;
-
-          if (valid && zcStop >= 9 && zcStop <= 22) {
-            lastSoundMs = millis();
-            if (byteDump.length() < 180) {
-              char ch = (byteVal >= 32 && byteVal <= 126) ? (char)byteVal : '.';
-              char buf[12];
-              snprintf(buf, sizeof(buf), " %02X(%c)", byteVal, ch);
-              byteDump += buf;
-            }
-
-            switch (rxState) {
-              case WAIT_SYNC:
-                if (byteVal == SYNC_BYTE) {
-                  rxState = WAIT_SEQ;
-                } else if (byteVal == SYNC_ACK || byteVal == SYNC_NAK) {
-                  ctrlType = byteVal;
-                  rxState = CTRL_SEQ;
-                }
-                break;
-
-              case WAIT_SEQ:
-                rxSeq = byteVal;
-                rxState = WAIT_LEN;
-                break;
-
-              case WAIT_LEN: {
-                rxLenFlags = byteVal;
-                bool more = (byteVal & 0x80) != 0;
-                uint8_t lenVal = byteVal & 0x7F;
-                if (lenVal > 0 && lenVal <= MAX_PAYLOAD) {
-                  expectedLen = lenVal;
-                  expectMore = more;
-                  rxIdx = 0;
-                  rxState = READ_PAYLOAD;
-                } else {
-                  pendingCtrlType = SYNC_NAK;
-                  pendingCtrlSeq = expectedSeq;
-                  rxState = WAIT_SYNC;
-                }
-                break;
-              }
-
-              case READ_PAYLOAD:
-                rxBuf[rxIdx++] = byteVal;
-                if (rxIdx >= expectedLen) rxState = READ_CRC;
-                break;
-
-              case READ_CRC: {
-                uint8_t crcCalc = calcFrameCRC8(rxSeq, rxLenFlags, rxBuf, expectedLen);
-                if (crcCalc == byteVal) {
-                  if (rxSeq == 0) {
-                    // Начало нового сообщения — сбрасываем незавершённый буфер
-                    rxMsgBuf = "";
-                    expectedSeq = 0;
-                  }
-                  if (rxSeq == expectedSeq) {
-                    if (rxMsgBuf.length() + expectedLen <= MAX_MESSAGE_BYTES) {
-                      rxBuf[expectedLen] = '\0';
-                      rxMsgBuf += (char*)rxBuf;
-                      expectedSeq = (uint8_t)(rxSeq + 1);
-                      if (!expectMore) {
-                        char* rxCopy = strdup(rxMsgBuf.c_str());
-                        if (rxCopy != NULL) {
-                          if (xQueueSend(audioToBtQueue, &rxCopy, 0) != pdTRUE) free(rxCopy);
-                        }
-                        rxMsgBuf = "";
-                        expectedSeq = 0;
-                      }
-                      pendingCtrlType = SYNC_ACK;
-                      pendingCtrlSeq = rxSeq;
-                    } else {
-                      rxMsgBuf = "";
-                      expectedSeq = 0;
-                      pendingCtrlType = SYNC_NAK;
-                      pendingCtrlSeq = 0;
-                    }
-                  } else if (expectedSeq != 0 && rxSeq == (uint8_t)(expectedSeq - 1)) {
-                    // Дубликат уже принятого фрагмента (наш ACK потерялся)
-                    pendingCtrlType = SYNC_ACK;
-                    pendingCtrlSeq = rxSeq;
-                  } else {
-                    pendingCtrlType = SYNC_NAK;
-                    pendingCtrlSeq = expectedSeq;
-                  }
-                } else {
-                  pendingCtrlType = SYNC_NAK;
-                  pendingCtrlSeq = expectedSeq;
-                }
-                rxState = WAIT_SYNC;
-                break;
-              }
-
-              case CTRL_SEQ:
-                ctrlSeq = byteVal;
-                rxState = CTRL_CRC;
-                break;
-
-              case CTRL_CRC: {
-                if (calcCRC8(&ctrlSeq, 1) == byteVal && txWaitingAck && txHasCur) {
-                  if (ctrlType == SYNC_ACK && ctrlSeq == txCur.seq) {
-                    bool wasLast = !txCur.more;
-                    free(txCur.data);
-                    txCur.data = NULL;
-                    txHasCur = false;
-                    txWaitingAck = false;
-                    if (wasLast) sendStatusToPhone("OK:SENT");
-                  } else if (ctrlType == SYNC_NAK && ctrlSeq == txCur.seq) {
-                    txWaitingAck = false;
-                    txNextAttemptMs = millis() + random(150, 450);
-                    sendDebugToPhone("ARQ:NAK seq=" + String(ctrlSeq));
-                  }
-                }
-                rxState = WAIT_SYNC;
-                break;
-              }
-            }
-
-            readIdx = alignedPos + FRAME_SAMPLES - 18;
-            continue;
-          } else if (rxState == WAIT_LEN) {
-            if (byteDump.indexOf("ERR_LEN") == -1) {
-              byteDump += " ERR_LEN[";
-              for (int k = 0; k < 10; k++) {
-                byteDump += String(zcLog[k]) + (k < 9 ? "," : "");
-              }
-              byteDump += "]";
-            }
+        // Собираем всех кандидатов и выбираем ближайшего к ожидаемой позиции
+        // среди тех, у кого запас >= 85% от максимального (плато на серии одинаковых бит).
+        uint8_t candVal[24]; float candMargin[24]; int32_t candPos[24];
+        int nCand = 0;
+        for (int32_t p = lo; p <= hi; p++) {
+          uint8_t v; float m;
+          if (checkByte((uint32_t)p, v, m)) {
+            if (nCand < 24) { candPos[nCand] = p; candVal[nCand] = v; candMargin[nCand] = m; nCand++; }
+            if (m > bestMargin) bestMargin = m;
           }
         }
+        if (nCand > 0) {
+          float thr = bestMargin * 0.85f;
+          float bestDist = 1e9f;
+          for (int c = 0; c < nCand; c++) {
+            if (candMargin[c] < thr) continue;
+            float d = fabsf((float)candPos[c] - nextBytePos);
+            if (d < bestDist) { bestDist = d; bytePos = (uint32_t)candPos[c]; byteVal = candVal[c]; have = true; }
+          }
+        } else {
+          // Синхронизация потеряна — сбрасываем захват и ищем заново с начала окна
+          synced = false;
+          int32_t back = expPos - rx.tol;
+          if (back > 0 && (int32_t)readIdx < back) readIdx = (uint32_t)back;
+          continue;
+        }
+      } else {
+        // Свободный поиск в окне до 2 бит: выбираем самый ранний из уверенных
+        uint32_t lo = readIdx;
+        uint32_t hi = writeIdx - need;
+        uint32_t scanEnd = lo + (uint32_t)(2.0f * rx.bitLen);
+        if (hi > scanEnd) hi = scanEnd;
+        if (hi < lo) break;
+
+        // Двух проходов достаточно: max margin, затем самый ранний >= 85% от него
+        // (буфер кандидатов не нужен — стек задачи ограничен).
+        for (uint32_t p = lo; p <= hi; p++) {
+          uint8_t v; float m;
+          if (checkByte(p, v, m) && m > bestMargin) bestMargin = m;
+        }
+        if (bestMargin <= 0) {
+          readIdx = hi + 1;
+          break;
+        }
+        float thr = bestMargin * 0.85f;
+        for (uint32_t p = lo; p <= hi; p++) {
+          uint8_t v; float m;
+          if (checkByte(p, v, m) && m >= thr) {
+            bytePos = p; byteVal = v; have = true;
+            break;
+          }
+        }
+        if (!have) { readIdx = hi + 1; break; }
       }
 
-      readIdx += SEARCH_STEP;
+      if (!have) break;
+
+      // --- байт принят ---
+      synced = true;
+      nextBytePos = (float)bytePos + 10.0f * rx.bitLen;
+      readIdx = bytePos + 1;
+
+      lastSoundMs = millis();
+      if (byteDump.length() < 180) {
+        char ch = (byteVal >= 32 && byteVal <= 126) ? (char)byteVal : '.';
+        char buf[12];
+        snprintf(buf, sizeof(buf), " %02X(%c)", byteVal, ch);
+        byteDump += buf;
+      }
+
+      switch (rxState) {
+        case WAIT_SYNC:
+          if (byteVal == SYNC_BYTE) {
+            rxState = WAIT_SEQ;
+          } else if (byteVal == SYNC_ACK || byteVal == SYNC_NAK) {
+            ctrlType = byteVal;
+            rxState = CTRL_SEQ;
+          }
+          break;
+
+        case WAIT_SEQ:
+          rxSeq = byteVal;
+          rxState = WAIT_LEN;
+          break;
+
+        case WAIT_LEN: {
+          rxLenFlags = byteVal;
+          bool more = (byteVal & 0x80) != 0;
+          uint8_t lenVal = byteVal & 0x7F;
+          if (lenVal > 0 && lenVal <= MAX_PAYLOAD) {
+            expectedLen = lenVal;
+            expectMore = more;
+            rxIdx = 0;
+            rxState = READ_PAYLOAD;
+          } else {
+            pendingCtrlType = SYNC_NAK;
+            pendingCtrlSeq = expectedSeq;
+            rxState = WAIT_SYNC;
+          }
+          break;
+        }
+
+        case READ_PAYLOAD:
+          rxBuf[rxIdx++] = byteVal;
+          if (rxIdx >= expectedLen) rxState = READ_CRC;
+          break;
+
+        case READ_CRC: {
+          uint8_t crcCalc = calcFrameCRC8(rxSeq, rxLenFlags, rxBuf, expectedLen);
+          if (crcCalc == byteVal) {
+            if (rxSeq == 0) {
+              // Начало нового сообщения — сбрасываем незавершённый буфер
+              rxMsgBuf = "";
+              expectedSeq = 0;
+            }
+            if (rxSeq == expectedSeq) {
+              if (rxMsgBuf.length() + expectedLen <= MAX_MESSAGE_BYTES) {
+                rxBuf[expectedLen] = '\0';
+                rxMsgBuf += (char*)rxBuf;
+                expectedSeq = (uint8_t)(rxSeq + 1);
+                if (!expectMore) {
+                  char* rxCopy = strdup(rxMsgBuf.c_str());
+                  if (rxCopy != NULL) {
+                    if (xQueueSend(audioToBtQueue, &rxCopy, 0) != pdTRUE) free(rxCopy);
+                  }
+                  rxMsgBuf = "";
+                  expectedSeq = 0;
+                }
+                pendingCtrlType = SYNC_ACK;
+                pendingCtrlSeq = rxSeq;
+              } else {
+                rxMsgBuf = "";
+                expectedSeq = 0;
+                pendingCtrlType = SYNC_NAK;
+                pendingCtrlSeq = 0;
+              }
+            } else if (expectedSeq != 0 && rxSeq == (uint8_t)(expectedSeq - 1)) {
+              // Дубликат уже принятого фрагмента (наш ACK потерялся)
+              pendingCtrlType = SYNC_ACK;
+              pendingCtrlSeq = rxSeq;
+            } else {
+              pendingCtrlType = SYNC_NAK;
+              pendingCtrlSeq = expectedSeq;
+            }
+          } else {
+            pendingCtrlType = SYNC_NAK;
+            pendingCtrlSeq = expectedSeq;
+          }
+          rxState = WAIT_SYNC;
+          break;
+        }
+
+        case CTRL_SEQ:
+          ctrlSeq = byteVal;
+          rxState = CTRL_CRC;
+          break;
+
+        case CTRL_CRC: {
+          if (calcCRC8(&ctrlSeq, 1) == byteVal && txWaitingAck && txHasCur) {
+            if (ctrlType == SYNC_ACK && ctrlSeq == txCur.seq) {
+              bool wasLast = !txCur.more;
+              free(txCur.data);
+              txCur.data = NULL;
+              txHasCur = false;
+              txWaitingAck = false;
+              if (wasLast) sendStatusToPhone("OK:SENT");
+            } else if (ctrlType == SYNC_NAK && ctrlSeq == txCur.seq) {
+              txWaitingAck = false;
+              txNextAttemptMs = millis() + random(150, 450);
+              sendDebugToPhone("ARQ:NAK seq=" + String(ctrlSeq));
+            }
+          }
+          rxState = WAIT_SYNC;
+          break;
+        }
+      }
     }
   }
 }
@@ -604,7 +753,23 @@ void handleCommand(String cmd) {
     dacVolume = constrain(vol, 10, 127);
     prefs.putUChar("vol", dacVolume);
     SerialBT.println("OK:VOL=" + String(dacVolume));
-  } 
+  }
+  else if (cmd.startsWith("CMD:BAUD=")) {
+    int b = cmd.substring(9).toInt();
+    if (b != BAUD_300 && b != BAUD_600) {
+      SerialBT.println("ERR:BAUD (" + String(modemBaud) + ")");
+      return;
+    }
+    prefs.putUShort("baud", (uint16_t)b);
+    if ((uint16_t)b != modemBaud) {
+      pendingBaud = (uint16_t)b;
+      baudChangePending = true;
+    }
+    SerialBT.println("OK:BAUD=" + String(b));
+  }
+  else if (cmd == "CMD:BAUD?") {
+    SerialBT.println("BAUD=" + String(modemBaud));
+  }
   else {
     if (cmd.startsWith("DATA:")) cmd = cmd.substring(5);
     size_t total = cmd.length();
@@ -673,6 +838,10 @@ void setup() {
 
   prefs.begin("modem", false);
   dacVolume = prefs.getUChar("vol", 45);
+  uint16_t savedBaud = prefs.getUShort("baud", DEFAULT_BAUD);
+  if (savedBaud != BAUD_300 && savedBaud != BAUD_600) savedBaud = DEFAULT_BAUD;
+  modemBaud = savedBaud;
+  txSamplesBit = TX_SAMPLE_RATE / (int)modemBaud;
 
   btToAudioQueue = xQueueCreate(BT_TX_QUEUE_LEN, sizeof(TxPacket));
   audioToBtQueue = xQueueCreate(10, sizeof(char*));
@@ -680,7 +849,13 @@ void setup() {
 
   SerialBT.begin("ESP32-AudioModem");
 
-  xTaskCreatePinnedToCore(audioDspTask, "AudioDSP", 8192, NULL, 1, NULL, 1);
+  // Приоритет 5 — выше loopTask (приоритет 1, ядро 1): иначе на каждом
+  // кванте времени планировщика (10 мс) DSP-задача вытеснялась на ~1 мс,
+  // ЦАП замирал и сигнал ESP32→ПК рвался. На 300 бод это маскировалось
+  // (бит 3.3 мс), на 600 бод (бит 1.67 мс) провал 1 мс ломал приём.
+  // Чтобы loopTask не голодал (команды, LED), DSP отдаёт процессор при
+  // паузах и периодически в режиме тестового тона (см. testToneActive).
+  xTaskCreatePinnedToCore(audioDspTask, "AudioDSP", 8192, NULL, 5, NULL, 1);
 }
 
 // ================= ОСНОВНОЙ ЦИКЛ (ЯДРО 0) =================
@@ -741,4 +916,9 @@ void loop() {
       }
     }
   }
+
+  // Отдаём процессор: без блокировки loop() (приоритет 1) вытесняет
+  // audioDspTask на каждом кванте (10 мс) — в TX-сигнале появлялся
+  // провал ~1 мс, который рвал приём на 600 бод.
+  vTaskDelay(1);
 }

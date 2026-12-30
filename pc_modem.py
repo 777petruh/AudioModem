@@ -14,6 +14,7 @@ import numpy as np
 import sounddevice as sd
 
 BAUD_RATE = 300
+SUPPORTED_BAUDS = (300, 600)
 SAMPLE_RATES = (48000, 44100)
 FREQ_SPACE = 1200.0
 FREQ_MARK = 2400.0
@@ -52,9 +53,10 @@ def calc_crc8(data: bytes) -> int:
 
 
 class ModemCodec:
-    def __init__(self, sample_rate: int):
+    def __init__(self, sample_rate: int, baud_rate: int = BAUD_RATE):
         self.sample_rate = float(sample_rate)
-        self.samples_bit = int(round(self.sample_rate / BAUD_RATE))
+        self.baud_rate = int(baud_rate)
+        self.samples_bit = int(round(self.sample_rate / self.baud_rate))
         self.trim = self.samples_bit // 5
         self.core_len = self.samples_bit - 2 * self.trim
         self.frame_samples = self.samples_bit * 10
@@ -667,6 +669,7 @@ class AudioModem:
         self.debug_enabled = False
         self.connected = False
         self.rate = 0
+        self.baud_rate = BAUD_RATE
         self.codec = None
         self.decoder = None
         self.in_stream = None
@@ -951,13 +954,13 @@ class AudioModem:
         self.in_stream = None
         self.out_stream = None
 
-    def connect(self, in_dev: int, out_dev: int):
+    def connect(self, in_dev: int, out_dev: int, baud_rate: int = BAUD_RATE):
         with self._lock:
             if self.connected:
                 return
             last_error = None
             for rate in SAMPLE_RATES:
-                codec = ModemCodec(rate)
+                codec = ModemCodec(rate, baud_rate)
                 in_stream = None
                 out_stream = None
                 try:
@@ -998,6 +1001,7 @@ class AudioModem:
                     self.in_stream = in_stream
                     self.out_stream = out_stream
                     self.rate = rate
+                    self.baud_rate = codec.baud_rate
                     in_stream.start()
                     out_stream.start()
                     self.connected = True
@@ -1038,6 +1042,7 @@ class AudioModem:
             self.decoder = None
             self.current_rms = 0.0
             self.current_out_rms = 0.0
+            self.baud_rate = BAUD_RATE
             self.tx_control = queue.Queue()
             self.tx_data = queue.Queue()
             self._tx_remainder = None
@@ -1126,6 +1131,26 @@ class ModemApp:
             devices_frame, text="Подключить", command=self.toggle_connection
         )
         self.connect_btn.grid(row=1, column=2, padx=(8, 0), pady=3)
+
+        ttk.Label(devices_frame, text="Скорость (бод):").grid(
+            row=2, column=0, sticky="w", padx=(0, 8), pady=3
+        )
+        saved_baud = self._settings.get("baud", BAUD_RATE)
+        self.baud_var = tk.StringVar(value=str(saved_baud))
+        self.baud_combo = ttk.Combobox(
+            devices_frame,
+            state="readonly",
+            width=10,
+            textvariable=self.baud_var,
+            values=[str(b) for b in SUPPORTED_BAUDS],
+        )
+        self.baud_combo.grid(row=2, column=1, sticky="w", pady=3)
+        self.baud_combo.bind("<<ComboboxSelected>>", self._on_baud_selected)
+        ttk.Label(
+            devices_frame,
+            text="300 — надёжнее, 600 — быстрее (должна совпадать с ESP32)",
+            foreground="#555555",
+        ).grid(row=2, column=2, sticky="w", padx=(8, 0), pady=3)
 
         level_frame = ttk.Frame(main)
         level_frame.pack(fill="x", pady=(10, 8))
@@ -1344,6 +1369,7 @@ class ModemApp:
     def _save_settings(self):
         self._settings["input"] = self._selected_device_key(self.input_combo)
         self._settings["output"] = self._selected_device_key(self.output_combo)
+        self._settings["baud"] = self._selected_baud()
         try:
             path = _settings_path()
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1353,6 +1379,16 @@ class ModemApp:
             pass
 
     def _on_device_selected(self, event=None):
+        self._save_settings()
+
+    def _selected_baud(self) -> int:
+        try:
+            baud = int(self.baud_var.get())
+        except (TypeError, ValueError):
+            return BAUD_RATE
+        return baud if baud in SUPPORTED_BAUDS else BAUD_RATE
+
+    def _on_baud_selected(self, event=None):
         self._save_settings()
 
     def _pick_saved_position(self, choices, saved_key):
@@ -1474,8 +1510,9 @@ class ModemApp:
 
         self.connect_btn.config(state="disabled")
         self.root.update_idletasks()
+        baud = self._selected_baud()
         try:
-            self.modem.connect(in_idx, out_idx)
+            self.modem.connect(in_idx, out_idx, baud)
         except Exception as exc:
             self._log_error(f"не удалось подключиться: {exc}")
             messagebox.showerror(
@@ -1490,7 +1527,7 @@ class ModemApp:
         in_label = self.input_combo.get()
         out_label = self.output_combo.get()
         self._log_system(
-            f"Подключено ({self.modem.rate} Гц, {BAUD_RATE} бод). "
+            f"Подключено ({self.modem.rate} Гц, {self.modem.baud_rate} бод). "
             f"Микрофон: {in_label}; Динамики: {out_label}"
         )
 
@@ -1501,6 +1538,7 @@ class ModemApp:
         combo_state = "disabled" if connected else "readonly"
         self.input_combo.config(state=combo_state)
         self.output_combo.config(state=combo_state)
+        self.baud_combo.config(state=combo_state)
         self.refresh_btn.config(state="disabled" if connected else "normal")
         self.msg_entry.config(state="normal" if connected else "disabled")
         self.send_btn.config(state="normal" if connected else "disabled")
@@ -1535,7 +1573,7 @@ class ModemApp:
             self._log(f"Вы: {text}", "user")
             chunks = (raw_len + MAX_PAYLOAD - 1) // MAX_PAYLOAD
             if chunks > 1:
-                est_sec = raw_len * 10 / BAUD_RATE * 1.6
+                est_sec = raw_len * 10 / self.modem.baud_rate * 1.6
                 self._log_system(
                     f"Отправка: {raw_len} байт, {chunks} пакетов, ~{est_sec:.0f} с"
                 )
@@ -1640,113 +1678,115 @@ def _self_test() -> int:
         devices = sd.query_devices()
         payload = "Тест AFSK 123".encode("utf-8")
         long_text = ("Длинное сообщение для проверки фрагментации. " * 12).strip()
-        for rate in SAMPLE_RATES:
-            codec = ModemCodec(rate)
+        for baud in SUPPORTED_BAUDS:
+            for rate in SAMPLE_RATES:
+                codec = ModemCodec(rate, baud)
+                tag = f"{rate} Hz, {baud} baud"
 
-            # 1. Одиночный кадр данных с seq=0
-            got_data = []
-            decoder = FrameDecoder(
-                codec,
-                lambda seq, more, data, ok: got_data.append((seq, more, data, ok)),
-            )
-            signal = codec.build_signal(payload, seq=0, more=False)
-            for start in range(0, len(signal), 480):
-                decoder.feed(signal[start:start + 480])
-            if got_data != [(0, False, payload, True)]:
-                return fail(
-                    f"SELF-TEST DECODE FAILED at {rate} Hz: {got_data[:1]}", 2
-                )
-
-            # 2. Фрагментация + ARQ-цикл, в т.ч. с потерей первого ACK
-            def make_receiver():
-                state = {"expected": 0, "buf": bytearray(), "msgs": [], "ctrl": None}
-
-                def on_data(seq, more, data, crc_ok):
-                    if not crc_ok:
-                        state["ctrl"] = codec.build_control_frame(
-                            SYNC_NAK, state["expected"], append_silence=False
-                        )
-                        return
-                    if seq == state["expected"]:
-                        if seq == 0:
-                            state["buf"].clear()
-                        state["buf"].extend(data)
-                        state["expected"] = (seq + 1) & 0xFF
-                        if not more:
-                            state["msgs"].append(
-                                bytes(state["buf"]).decode("utf-8")
-                            )
-                            state["buf"].clear()
-                            state["expected"] = 0
-                        state["ctrl"] = codec.build_control_frame(
-                            SYNC_ACK, seq, append_silence=False
-                        )
-                    elif (
-                        state["expected"] != 0
-                        and seq == ((state["expected"] - 1) & 0xFF)
-                    ):
-                        state["ctrl"] = codec.build_control_frame(
-                            SYNC_ACK, seq, append_silence=False
-                        )
-                    else:
-                        state["ctrl"] = codec.build_control_frame(
-                            SYNC_NAK, state["expected"], append_silence=False
-                        )
-
-                return state, on_data
-
-            for drop_first_ack in (False, True):
-                rx_state, rx_on_data = make_receiver()
-                rx_decoder = FrameDecoder(codec, rx_on_data)
-                tx_controls = []
-                tx_decoder = FrameDecoder(
+                # 1. Одиночный кадр данных с seq=0
+                got_data = []
+                decoder = FrameDecoder(
                     codec,
-                    lambda *args: None,
-                    lambda kind, seq, ok: tx_controls.append((kind, seq, ok)),
+                    lambda seq, more, data, ok: got_data.append((seq, more, data, ok)),
                 )
-                chunks = codec.split_chunks(long_text)
-                dropped = False
-                for i, chunk in enumerate(chunks):
-                    seq = i & 0xFF
-                    more = i < len(chunks) - 1
-                    acked = False
-                    for _attempt in range(TX_MAX_ATTEMPTS):
-                        rx_state["ctrl"] = None
-                        tx_controls.clear()
-                        sig = codec.build_signal(
-                            chunk, seq=seq, more=more, append_silence=False
-                        )
-                        for start in range(0, len(sig), 480):
-                            rx_decoder.feed(sig[start:start + 480])
-                        ctrl = rx_state["ctrl"]
-                        if ctrl is None:
-                            return fail(
-                                f"SELF-TEST NO ACK at {rate} Hz, seq={seq}", 4
-                            )
-                        if drop_first_ack and not dropped:
-                            dropped = True
-                            continue
-                        for start in range(0, len(ctrl), 480):
-                            tx_decoder.feed(ctrl[start:start + 480])
-                        if not tx_controls or not tx_controls[-1][2]:
-                            return fail(
-                                f"SELF-TEST BAD CTRL at {rate} Hz: {tx_controls}",
-                                5,
-                            )
-                        kind, got_seq, _ok = tx_controls[-1]
-                        if kind == SYNC_ACK and got_seq == seq:
-                            acked = True
-                            break
-                    if not acked:
-                        return fail(
-                            f"SELF-TEST ARQ FAILED at {rate} Hz, seq={seq}", 6
-                        )
-                if rx_state["msgs"] != [long_text]:
+                signal = codec.build_signal(payload, seq=0, more=False)
+                for start in range(0, len(signal), 480):
+                    decoder.feed(signal[start:start + 480])
+                if got_data != [(0, False, payload, True)]:
                     return fail(
-                        f"SELF-TEST FRAGMENT FAILED at {rate} Hz: "
-                        f"got {len(rx_state['msgs'])} msg(s)",
-                        3,
+                        f"SELF-TEST DECODE FAILED at {tag}: {got_data[:1]}", 2
                     )
+
+                # 2. Фрагментация + ARQ-цикл, в т.ч. с потерей первого ACK
+                def make_receiver():
+                    state = {"expected": 0, "buf": bytearray(), "msgs": [], "ctrl": None}
+
+                    def on_data(seq, more, data, crc_ok):
+                        if not crc_ok:
+                            state["ctrl"] = codec.build_control_frame(
+                                SYNC_NAK, state["expected"], append_silence=False
+                            )
+                            return
+                        if seq == state["expected"]:
+                            if seq == 0:
+                                state["buf"].clear()
+                            state["buf"].extend(data)
+                            state["expected"] = (seq + 1) & 0xFF
+                            if not more:
+                                state["msgs"].append(
+                                    bytes(state["buf"]).decode("utf-8")
+                                )
+                                state["buf"].clear()
+                                state["expected"] = 0
+                            state["ctrl"] = codec.build_control_frame(
+                                SYNC_ACK, seq, append_silence=False
+                            )
+                        elif (
+                            state["expected"] != 0
+                            and seq == ((state["expected"] - 1) & 0xFF)
+                        ):
+                            state["ctrl"] = codec.build_control_frame(
+                                SYNC_ACK, seq, append_silence=False
+                            )
+                        else:
+                            state["ctrl"] = codec.build_control_frame(
+                                SYNC_NAK, state["expected"], append_silence=False
+                            )
+
+                    return state, on_data
+
+                for drop_first_ack in (False, True):
+                    rx_state, rx_on_data = make_receiver()
+                    rx_decoder = FrameDecoder(codec, rx_on_data)
+                    tx_controls = []
+                    tx_decoder = FrameDecoder(
+                        codec,
+                        lambda *args: None,
+                        lambda kind, seq, ok: tx_controls.append((kind, seq, ok)),
+                    )
+                    chunks = codec.split_chunks(long_text)
+                    dropped = False
+                    for i, chunk in enumerate(chunks):
+                        seq = i & 0xFF
+                        more = i < len(chunks) - 1
+                        acked = False
+                        for _attempt in range(TX_MAX_ATTEMPTS):
+                            rx_state["ctrl"] = None
+                            tx_controls.clear()
+                            sig = codec.build_signal(
+                                chunk, seq=seq, more=more, append_silence=False
+                            )
+                            for start in range(0, len(sig), 480):
+                                rx_decoder.feed(sig[start:start + 480])
+                            ctrl = rx_state["ctrl"]
+                            if ctrl is None:
+                                return fail(
+                                    f"SELF-TEST NO ACK at {tag}, seq={seq}", 4
+                                )
+                            if drop_first_ack and not dropped:
+                                dropped = True
+                                continue
+                            for start in range(0, len(ctrl), 480):
+                                tx_decoder.feed(ctrl[start:start + 480])
+                            if not tx_controls or not tx_controls[-1][2]:
+                                return fail(
+                                    f"SELF-TEST BAD CTRL at {tag}: {tx_controls}",
+                                    5,
+                                )
+                            kind, got_seq, _ok = tx_controls[-1]
+                            if kind == SYNC_ACK and got_seq == seq:
+                                acked = True
+                                break
+                        if not acked:
+                            return fail(
+                                f"SELF-TEST ARQ FAILED at {tag}, seq={seq}", 6
+                            )
+                    if rx_state["msgs"] != [long_text]:
+                        return fail(
+                            f"SELF-TEST FRAGMENT FAILED at {tag}: "
+                            f"got {len(rx_state['msgs'])} msg(s)",
+                            3,
+                        )
         if sys.stdout is not None:
             print(f"SELF-TEST OK, devices={len(devices)}")
         return 0
